@@ -61,11 +61,27 @@ def test_lead_lag_finds_a_planted_lead_and_little_else():
     Y = rng.normal(0, .01, (T, 8))
     X = rng.normal(0, .01, (T, 6))
     X[5:, 0] += 0.35 * Y[:-5, 7]                    # XLE leads S0 by 5 days
-    res = cv.lead_lag(_frame(X, [f'S{i}' for i in range(6)]), _frame(Y, ANCHORS))
+    res, _ = cv.lead_lag(_frame(X, [f'S{i}' for i in range(6)]), _frame(Y, ANCHORS), n_flips=2000)
     found = res[res.fdr]
     assert ((found.symbol == 'S0') & (found.anchor == 'XLE')).any()
     assert ((found.symbol != 'S0') | (found.anchor != 'XLE')).sum() <= 2
     assert (res[res.symbol != 'S0'].p < 0.05).mean() < 0.12
+
+
+def test_lead_lag_is_not_fooled_by_shared_volatility():
+    """One market factor with violent volatility regimes and no predictability."""
+    rate, omni = [], []
+    for seed in range(20):
+        rng = np.random.default_rng(100 + seed)
+        T = 1200
+        vol = .01 * np.exp(1.2 * np.sin(np.arange(T) / 60) + .3 * rng.normal(size=T))
+        m = rng.normal(size=(T, 1))
+        X = (m + rng.normal(size=(T, 6))) * vol[:, None]
+        Y = (m + rng.normal(size=(T, 8))) * vol[:, None]
+        res, _ = cv.lead_lag(_frame(X, [f'S{i}' for i in range(6)]), _frame(Y, ANCHORS), n_flips=100)
+        rate.append((res.p < .05).mean()); omni.append(res.attrs['omnibus_p'] < .05)
+    assert np.mean(rate) < 0.09
+    assert np.mean(omni) <= 0.15
 
 
 def test_date_bootstrap_covers_where_the_naive_interval_does_not():

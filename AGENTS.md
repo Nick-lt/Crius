@@ -46,7 +46,13 @@ finetune/dataset_macro.py  # Training dataset: per-window per-symbol z-score nor
 finetune/train_macro_forecaster.py  # Training loop (time-split, early stopping)
 finetune/train_stock_heads.py       # StockHead training (frozen encoder, hybrid MSE+BCE loss)
 config.py               # Central config (MODE, symbols, paths, thresholds)
-backtest.py             # Walk-forward evaluation vs momentum baselines
+backtest.py             # Trained V1 checkpoint on the untouched last block
+walk_forward.py         # Retrains V3 per fold vs baselines: the honest score
+verify_correlations.py  # Correlation audit, no model needed
+corr_verify.py          # Statistics of links + gate_multiplier()
+eval_stats.py           # Date-block bootstrap, skill, Sharpe
+market_data.py          # Cached full history for the studies
+finetune/splits.py      # The one train/val/test split
 ```
 
 ## Critical Config (config.py)
@@ -54,7 +60,7 @@ backtest.py             # Walk-forward evaluation vs momentum baselines
 - `LOOKBACK = 120` — **must match training** (finetune/dataset_macro.py, train_macro_forecaster.py)
 - `PRED_LEN = 8` — prediction horizon (training target window)
 - `MODEL_PATH = "outputs/models/macro_forecaster/best.pt"` — trained checkpoint
-- `MACRO_SYMBOLS = ['SPY','IWM','TLT','IEF','HYG','GLD','UUP']` — **must match training** (finetune/dataset_macro.py:MACRO_SYMBOLS); UVXY removed (redundant with VIX), IEF/HYG added for yield curve + credit, UUP (DXY proxy ETF) for dollar
+- `MACRO_SYMBOLS` — 8 anchors (7 below + XLE) for correlations, charts and V3. The V1 encoder uses only the first 7, `finetune/dataset_macro.py:MACRO_SYMBOLS` = SPY, IWM, TLT, IEF, HYG, GLD, UUP; UVXY removed (redundant with VIX), IEF/HYG added for yield curve + credit, UUP (DXY proxy ETF) for dollar
 - `MICRO_SYMBOLS` — 18 tickers for micro selection + training labels
 
 ## Critical Training/Inference Parity
@@ -127,38 +133,27 @@ Python 3.10+ recommended. CUDA optional (auto-detected).
 - **Not enough overlapping history**: Increase `TRAIN_LOOKBACK_DAYS` in train script or reduce `LOOKBACK` in config (must match!)
 - **yfinance rate limits**: `fetch_data._period_for()` requests 1.5× lookback days as buffer
 - **Headless environments**: Set `config.MODE = "support"` (sets matplotlib Agg backend)
-- **Feature mismatch**: `MACRO_SYMBOLS` order in `config.py`, `finetune/dataset_macro.py`, `run_model.py` must match exactly; changing symbols requires retraining
+- **Feature mismatch**: build V1 tensors with `run_model.build_feature_tensor()` only, never by looping over `config.MACRO_SYMBOLS` (8 symbols = 41 features, model expects 36); changing symbols requires retraining
 - **New training after symbol change**: Changing `MACRO_SYMBOLS` changes `n_features` (7*5+1=36), which is baked into the model architecture. The old checkpoint will be incompatible — must retrain.
 
-## Backtest Results (StockHead vs Momentum)
-Held-out test set — most recent 15% of each stock's timeline (Mar 2025 – Jul 2026, SPY +36%).
-18 symbols, 5726 samples, never touched during training or hyperparameter tuning.
+## Results: read before quoting any number
+See README "Results". No model here has a proven out-of-sample edge. Do not quote the old 55.6% / 56.8% /
+59.2% hit rates: they came from periods the models had trained or early-stopped on.
 
-| Metric | MSE-opt `best.pt` | Hit-opt `best_hit.pt` | Momentum |
-|--------|:-:|:-:|:-:|
-| MSE | 0.00617 | 0.00677 | 0.00787 |
-| MAE | 0.0572 | 0.0616 | 0.0635 |
-| Hit Rate | 55.6% | **56.0%** | 49.4% |
-| Hit 95% CI | 54.3–56.8% | **54.8–57.3%** | 48.1–50.7% |
-| Sharpe | 0.85 | **0.96** | −0.02 |
-| Cum. PnL | +65.8 | **+74.1** | −1.3 |
-| Beats Mom (Hit, 18 stocks) | 14/18 | **15/18** | – |
-
-**Caveats:**
-- Test period covers only one regime (strong bull, SPY +36%); the naive "always up" baseline scores 54.1%
-- ML hit CIs **do not overlap** with momentum CIs — the advantage is statistically significant
-- ML hit CIs **barely exclude** the naive estimate — the edge over "always up" in this bull regime is modest (~2pp)
-- 18 symbols is too small for reliable generalization inference; stock-level metrics should be read as descriptive, not conclusive
-- Hyperparameters (BCE_LAMBDA, BCE_TEMP) were tuned on the **validation** (middle 15%), not the test set — the test set was never touched until this final run
-
-Run with: `python backtest.py` (hit-opt default) or `python backtest.py --mse` (MSE-opt).
+Rules for any new claim:
+- Split with `finetune/splits.py` only (by date, purged, shared by encoder and heads). Never early-stop on test.
+- Report with `eval_stats.evaluate_predictions`: `skill` and its interval, next to always-up. Never use a
+  per-sample binomial/Wilson interval: 8-day windows on 18 co-moving stocks are not independent.
+- Test correlations with `corr_verify.py`. A same-day correlation is not a forecast; only `lead_lag()` tests that.
+- Validate a new statistic on data with no effect first. (Circular-shift p-values gave 16% false hits here.)
+- `pred` is the stock's own return. Its sign is the direction; never multiply it by an anchor correlation.
 
 ## Testing / Verification
 Formal tests (run from repo root):
 ```bash
-python tests/test_parity.py
+python -m pytest tests
 ```
-Covers:
+Covers (`test_parity.py`; see also `test_corr_verify.py` for the statistics and `test_pipeline.py` for splits, gate and look-ahead):
 - Feature tensor parity: `build_feature_tensor()` vs `MacroDataset.build_sample()` produce identical tensors for same input window
 - Tensor shape: output is `[1, lookback, 36]`
 - Feature order: columns match `MACRO_SYMBOLS` × OHLCV + VIX

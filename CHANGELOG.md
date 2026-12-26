@@ -1,5 +1,30 @@
 # Changelog
 
+## [V3.1] — 2026-12-26 — correlation verification
+
+Checkpoints must be **retrained**: the split changed, and older encoders saw the test period.
+
+### Fixed
+- Gate went long on predicted falls when the strongest anchor correlation was negative (`corr × pred > 0`).
+- Gate admitted 45% of pure noise; it now also needs a family-wise p-value ≤ 0.05.
+- Correlation cache stopped at a hard-coded 2026-08-21, after which the gate silently let everything through.
+- Encoder early-stopped on the heads' test set. All trainers now share `finetune/splits.py`.
+- `backtest_crius_rider.py` and `sweep_params.py` fed 41 features to a 36-feature model and hid the error, so
+  the Crius signal was always 0. Sharpe was also overstated by √3 (3-day steps annualised as daily).
+- `sweep_params.py` correlated price levels instead of returns, and tuned on training dates.
+- V3 graph head used raw returns as logits, which inflated `pred_8d`; the 0.012 threshold did not mean 1.2%.
+- `crius_risk`: a strongly negative 1-day forecast raised long size instead of blocking it.
+- App labelled V1 output as V3, and judged admission on the full history instead of 60 days.
+
+### Added
+- `verify_correlations.py`, `walk_forward.py`, `corr_verify.py`, `eval_stats.py`, 18 tests.
+
+### Withdrawn
+- V3 hit rates below (56.8%, 59.2%, IYT, CRM): 54% of that sample was training data. Out of sample V3 hits 51.2%, always-up 52.8%.
+
+### Changed
+- `backtest.py --purged` is gone: the split is always purged.
+
 ## [V3] — 2026-09-07 — 58-feat + dynamic correlation gate + Linear UI
 
 ### Macro

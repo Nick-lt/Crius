@@ -91,20 +91,24 @@ def build_report(macro_data, vix, micro_data) -> str:
             "'next' is signed: negative would mean the link flipped.\n",
             md(pd.DataFrame(rows, columns=['measure', '|r| now', 'pairs', 'now', 'next', 'same sign, %']))]
 
-    ll = cv.lead_lag(micro, macro)
+    ll, _ = cv.lead_lag(micro, macro)
     split = int(len(idx) * .7)
-    first = cv.lead_lag(micro.iloc[:split], macro.iloc[:split])
-    later = cv.lead_lag(micro.iloc[split:], macro.iloc[split:])
-    both = first.merge(later, on=['symbol', 'anchor', 'lag'], suffixes=('', '_later'))
-    hits = both[both.p < .05]
-    same = (np.sign(hits.r) == np.sign(hits.r_later)).mean() * 100 if len(hits) else float('nan')
-    rep = ((hits.p_later < .05) & (np.sign(hits.r) == np.sign(hits.r_later))).mean() * 100 if len(hits) else float('nan')
-    out += [f"\n## 4. Prediction\n\nAnchor's past 1/5/20-day return against the stock's next 8 days: "
-            f"{len(ll)} tests.\n\n"
-            f"- p < 0.05: {(ll.p < .05).sum()} ({(ll.p < .05).mean()*100:.1f}%; pure luck gives about 5%)\n"
+    first, _ = cv.lead_lag(micro.iloc[:split], macro.iloc[:split])
+    later, later_null = cv.lead_lag(micro.iloc[split:], macro.iloc[split:])
+    hit = (first.p < .05).to_numpy()
+    side = np.sign(first.r.to_numpy()[hit])
+    kept = float((side * later.r.to_numpy()[hit]).mean()) if hit.any() else 0.0
+    null = (side * later_null[:, hit]).mean(axis=1) if hit.any() else np.zeros(1)
+    p_rep = (1 + (null >= kept).sum()) / (len(null) + 1)
+    n_hit = int((ll.p < .05).sum())
+    out += [f"\n## 4. Prediction\n\nAnchor's past 1/5/20-day return against the stock's next 8 days "
+            f"(volatility-adjusted): {len(ll)} tests.\n\n"
+            f"- p < 0.05: {n_hit} ({n_hit/len(ll)*100:.1f}%). With no predictability at all, up to "
+            f"{ll.attrs['null_hits_95']} is normal, because the pairs move together. "
+            f"Whole-table p = {ll.attrs['omnibus_p']:.3f}\n"
             f"- survive multiple testing (FDR 10%): {int(ll.fdr.sum())}\n"
-            f"- found in the first 70% of history (p < 0.05): {len(hits)}; of these "
-            f"{same:.0f}% kept their sign later (luck: 50%), {rep:.0f}% were significant again (luck: 2.5%)\n"
+            f"- replication: {int(hit.sum())} pairs found in the first 70% of history have a mean "
+            f"correlation of {kept:+.3f} in their original direction in the last 30% (p = {p_rep:.3f})\n"
             f"- median |r|: {ll.r.abs().median():.3f}, i.e. {ll.r.abs().median()**2*100:.2f}% of variance\n",
             "Strongest:\n", md(ll.sort_values('p').head(8)[['symbol', 'anchor', 'lag', 'r', 'p', 'fdr']], '{:.3f}')]
     t = ll[(ll.symbol == 'IYT') & (ll.anchor == 'XLE')]

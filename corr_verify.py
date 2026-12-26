@@ -152,38 +152,70 @@ def bh_reject(p: np.ndarray, q: float = 0.10) -> np.ndarray:
     return out
 
 
+def _vol_standardize(rets: pd.DataFrame) -> pd.DataFrame:
+    """Returns in units of their own trailing volatility (known the day before)."""
+    vol = rets.ewm(halflife=20, min_periods=20).std().shift(1)
+    return (rets / vol).clip(-5, 5)
+
+
+def _masked_corr(F: np.ndarray, P: np.ndarray) -> np.ndarray:
+    """[S, A] correlations of F's columns (NaN allowed) with P's columns."""
+    W = np.isfinite(F).astype(float)
+    n = W.sum(0)
+    F = np.nan_to_num(F)
+    F = (F - F.sum(0) / n) * W
+    var_p = W.T @ P ** 2 - (W.T @ P) ** 2 / n[:, None]
+    return F.T @ P / np.sqrt((F ** 2).sum(0)[:, None] * var_p)
+
+
 def lead_lag(micro_rets: pd.DataFrame, macro_rets: pd.DataFrame, horizon: int = 8,
-             lags=(1, 5, 20), n_shifts: int = 500, seed: int = 0) -> pd.DataFrame:
+             lags=(1, 5, 20), n_flips: int = 5000,
+             seed: int = 0) -> tuple[pd.DataFrame, np.ndarray]:
     """
     Correlate each anchor's PAST k-day return with each stock's NEXT
     `horizon`-day return. This is the predictive claim behind "oil -> transport".
 
-    p-value: circular shifts of the anchor signal. Shifting keeps the strong
-    autocorrelation that overlapping windows create, which an ordinary p-value
-    ignores. `fdr` marks what survives multiple testing at 10%.
+    Null: every DAY of the whole market gets a random sign. Volatility regimes,
+    same-day co-movement and window overlap all stay; only the link from past to
+    future is destroyed. (Circular shifts, the usual choice, break up shared
+    volatility such as March 2020 and report 16% "significant" pairs at p < 0.05
+    where there is nothing to find.)
+
+    `fdr` marks pairs surviving multiple testing at 10%; that needs p-values near
+    0.1/len(out), hence the many flips. Because the pairs are
+    themselves correlated, judge the whole table by attrs['omnibus_p']: the chance
+    of at least this many p < 0.05 with no predictability at all. It looks for a
+    broad effect; a single isolated link is what `fdr` is for.
+
+    Returns (table, simulated null r's [n_flips, len(table)]).
     """
     idx = micro_rets.index.intersection(macro_rets.index)
-    lx = np.log1p(micro_rets.loc[idx])
-    ly = np.log1p(macro_rets.loc[idx])
-    fwd = lx.rolling(horizon).sum().shift(-horizon)
+    x = _vol_standardize(micro_rets.loc[idx])
+    y = _vol_standardize(macro_rets.loc[idx])
+    keep = y.notna().all(axis=1).to_numpy()
+    start = int(keep.argmax())
+    x, y = x.iloc[start:].to_numpy(), y.iloc[start:].fillna(0).to_numpy()
+    T, top = len(y), max(lags)
+
+    def all_r(sign):
+        cy = np.vstack([np.zeros(y.shape[1]), np.cumsum(y * sign, axis=0)])
+        xs = x * sign
+        bad = np.cumsum(np.vstack([np.zeros(x.shape[1]), np.isnan(xs)]), axis=0)
+        cx = np.vstack([np.zeros(x.shape[1]), np.cumsum(np.nan_to_num(xs), axis=0)])
+        t = np.arange(top, T - horizon + 1)            # decision after bar t-1
+        F = cx[t + horizon] - cx[t]
+        F[(bad[t + horizon] - bad[t]) > 0] = np.nan
+        return np.stack([_masked_corr(F, cy[t] - cy[t - k]) for k in lags]).ravel()
+
+    r = all_r(1.0)
     rng = np.random.default_rng(seed)
-    rows = []
-    for k in lags:
-        past = ly.rolling(k).sum()
-        for s in fwd:
-            df = pd.concat([fwd[s].rename('_f'), past], axis=1).dropna()
-            T, gap = len(df), 3 * max(horizon, k)
-            if T < 4 * gap:
-                continue
-            f, P = _standardize(df['_f'].to_numpy()), _standardize(df[past.columns].to_numpy())
-            r = f @ P
-            # correlation at every circular shift at once, via FFT
-            allr = np.fft.irfft(np.conj(np.fft.rfft(P, axis=0)) * np.fft.rfft(f)[:, None],
-                                n=T, axis=0)
-            shifts = rng.integers(gap, T - gap, n_shifts)
-            p = (1 + (np.abs(allr[shifts]) >= np.abs(r)).sum(axis=0)) / (n_shifts + 1)
-            rows += [{'symbol': s, 'anchor': m, 'lag': k, 'r': r[j], 'p': p[j], 'n': T}
-                     for j, m in enumerate(past.columns)]
-    out = pd.DataFrame(rows)
-    out['fdr'] = bh_reject(out['p'].to_numpy()) if len(out) else []
-    return out
+    null = np.stack([all_r(rng.choice([-1.0, 1.0], size=(T, 1))) for _ in range(n_flips)])
+    p = (1 + (np.abs(null) >= np.abs(r)).sum(axis=0)) / (n_flips + 1)
+    out = pd.DataFrame([(s, a, k) for k in lags for s in micro_rets for a in macro_rets],
+                       columns=['symbol', 'anchor', 'lag'])
+    out['r'], out['p'], out['fdr'] = r, p, bh_reject(p)
+    crit = np.quantile(np.abs(null), .95, axis=0)
+    hits, null_hits = (np.abs(r) > crit).sum(), (np.abs(null) > crit).sum(axis=1)
+    out.attrs = {'omnibus_p': float((1 + (null_hits >= hits).sum()) / (n_flips + 1)),
+                 'null_hits_95': int(np.quantile(null_hits, .95))}
+    return out, null
