@@ -11,19 +11,14 @@ from torch.utils.data import DataLoader, Subset
 import fetch_data
 from model.macro_forecaster import MacroForecaster
 from finetune.dataset_macro_v2 import MacroDatasetV2, N_FEATURES_V2
+from finetune.splits import time_split
 
 TRAIN_LOOKBACK_DAYS=1400
 EPOCHS=60
 BATCH_SIZE=64
 LR=1e-4
 WEIGHT_DECAY=1e-4
-VAL_FRACTION=0.15
 PATIENCE=8
-
-def _time_split(ds, val_frac):
-    order=sorted(range(len(ds)), key=lambda i: ds.samples[i].end_date)
-    cutoff=int(len(order)*(1-val_frac))
-    return Subset(ds, order[:cutoff]), Subset(ds, order[cutoff:])
 
 def main():
     device='cuda' if torch.cuda.is_available() else 'cpu'
@@ -32,7 +27,8 @@ def main():
     macro_data, vix = fetch_data.fetch_macro_data(lookback_days=TRAIN_LOOKBACK_DAYS)
     ds=MacroDatasetV2(macro_data, vix, lookback=120, pred_len=8)
     print(f"Samples: {len(ds)}")
-    train_set, val_set=_time_split(ds, VAL_FRACTION)
+    i_tr, i_va, _ = time_split(len(ds), gap=8)   # last block = test, untouched
+    train_set, val_set=Subset(ds, i_tr), Subset(ds, i_va)
     print(f"Train {len(train_set)} Val {len(val_set)}")
     train_loader=DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True)
     val_loader=DataLoader(val_set, batch_size=BATCH_SIZE, shuffle=False)

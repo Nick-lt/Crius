@@ -20,6 +20,7 @@ import config
 import fetch_data
 from model.macro_forecaster import MacroForecaster
 from finetune.dataset_macro import MacroDataset
+from finetune.splits import time_split
 
 # How much history to train on. fetch_data._period_for() pads this out to a
 # whole number of years, so this is roughly "5-6 years of trading days".
@@ -29,22 +30,7 @@ EPOCHS = 60
 BATCH_SIZE = 64
 LR = 1e-4
 WEIGHT_DECAY = 1e-4
-VAL_FRACTION = 0.15
 PATIENCE = 8  # early stopping
-
-
-def _time_split(dataset: MacroDataset, val_fraction: float):
-    """
-    Split by END DATE, not randomly. Windows overlap heavily (a 120-day
-    lookback shifted by one day is 119 days of shared data), so a random
-    split would let near-duplicate windows leak across train/val. Splitting
-    by date keeps all validation samples strictly after all training
-    samples.
-    """
-    order = sorted(range(len(dataset)), key=lambda i: dataset.samples[i].end_date)
-    cutoff = int(len(order) * (1 - val_fraction))
-    train_idx, val_idx = order[:cutoff], order[cutoff:]
-    return Subset(dataset, train_idx), Subset(dataset, val_idx)
 
 
 def main():
@@ -71,8 +57,11 @@ def main():
         print("Warning: very few samples - consider increasing TRAIN_LOOKBACK_DAYS "
               "or the number of micro symbols.")
 
-    train_set, val_set = _time_split(dataset, VAL_FRACTION)
-    print(f"Train: {len(train_set)}  Val: {len(val_set)}")
+    # Samples are already in date order. The test block stays unseen: early
+    # stopping on it would leak into every later backtest.
+    tr, va, te = time_split(len(dataset), gap=config.PRED_LEN)
+    train_set, val_set = Subset(dataset, tr), Subset(dataset, va)
+    print(f"Train: {len(train_set)}  Val: {len(val_set)}  Test (untouched): {len(te)}")
 
     train_loader = DataLoader(train_set, batch_size=BATCH_SIZE, shuffle=True)
     val_loader = DataLoader(val_set, batch_size=BATCH_SIZE, shuffle=False)

@@ -14,7 +14,7 @@ Usage inside RiderKronos_v5 / DT1 harness:
 Size logic (tunable):
   - signal ∈ [-1,1] → regime mult (bear=0, neutral=0.5, bull=1)
   - confidence ∈ [0,1] (MC dropout agreement) → scales size
-  - |pred_1d| threshold → skip low-conviction scalps
+  - pred_1d threshold → skip weak or negative forecasts (long-only)
   - pred_std → if high uncertainty, shrink
 
 This is the "quick 1R wins" wiring: 1d head decides, 8d is context.
@@ -30,7 +30,7 @@ BULL_THR = config.BULLISH_THRESHOLD  # 0.2
 BEAR_THR = config.BEARISH_THRESHOLD  # -0.2
 
 # Tuned from backtest: fee 5bps, threshold 0.005 gave +58.6 vs +62 raw
-DEFAULT_1D_THRESH = 0.003   # skip if |pred_1d| < 0.3%
+DEFAULT_1D_THRESH = 0.003   # skip if pred_1d < +0.3%
 DEFAULT_CONF_THRESH = 0.60  # skip if confidence < 60%
 DEFAULT_STD_CAP = 0.025     # if std > 2.5% -> halve size
 
@@ -155,9 +155,10 @@ class CriusRisk:
         if regime_mult == 0.0:
             allow = False
             reason.append("BEAR regime -> no new longs")
-        if pred_1d is not None and abs(pred_1d) < threshold_1d:
+        # long-only: a strongly NEGATIVE forecast must block, not pass as "conviction"
+        if pred_1d is not None and pred_1d < threshold_1d:
             allow = False
-            reason.append(f"|pred_1d| {abs(pred_1d):.4f} < {threshold_1d}")
+            reason.append(f"pred_1d {pred_1d:+.4f} < {threshold_1d}")
         if conf < conf_thresh:
             allow = False
             reason.append(f"conf {conf:.2f} < {conf_thresh}")
@@ -173,7 +174,7 @@ class CriusRisk:
         if std > DEFAULT_STD_CAP:
             size_mult *= max(0.3, 1.0 - (std - DEFAULT_STD_CAP) * 10)
         # strong 1d conviction boost
-        if pred_1d is not None and abs(pred_1d) > 0.015:
+        if pred_1d is not None and pred_1d > 0.015:
             size_mult = min(1.0, size_mult * 1.2)
 
         size_mult = float(np.clip(size_mult, 0.0, 1.0))

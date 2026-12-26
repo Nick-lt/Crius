@@ -92,7 +92,7 @@ def badge(signal: float, label: str) -> str:
 st.markdown("""
 <div style="display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:10px;">
   <div>
-    <div class="crius-kicker">Crius · Macro / Micro Forecaster · V3 58-feat · DT1 hybrid</div>
+    <div class="crius-kicker">Crius · Macro / Micro Forecaster</div>
     <div class="crius-title">Signal-informed momentum projection</div>
     <div class="crius-sub">8 macro anchors (SPY · IWM · XLE · TLT · IEF · HYG · GLD · UUP) + 60d rolling correlation · Not financial advice.</div>
   </div>
@@ -119,9 +119,9 @@ with st.sidebar:
     run_clicked = st.button("Run analysis  →", type="primary", use_container_width=True)
     st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
     with st.container(border=True):
-        st.markdown('<div class="metric-label">Model</div><div style="font-size:13px;color:#d0d6e0;">Macro AUX 58-feat + Graph head (cross-attention) · cross-symbol · IYT replaces XYZ</div>', unsafe_allow_html=True)
+        st.markdown('<div class="metric-label">Model</div><div style="font-size:13px;color:#d0d6e0;">V1 macro encoder (36 features) + stock head</div>', unsafe_allow_html=True)
         st.markdown('<div style="height:8px"></div><div class="metric-label">DT1 hybrid</div><div style="font-size:13px;color:#d0d6e0;">OFF by default · <span style="font-family:JetBrains Mono,monospace">DT1_CRIUS_VETO=1</span> + <span style="font-family:JetBrains Mono,monospace">DT1_CORR_THR=0.25</span></div>', unsafe_allow_html=True)
-    st.caption("Tip: przetestuj mały ticker w polu Custom — gate policzy max|corr| 60d vs 8 macro i pokaże veto/score.")
+    st.caption("Tip: przetestuj mały ticker w polu Custom — gate sprawdzi, czy korelacja 60d z 8 kotwicami jest silniejsza niż przypadek.")
 
 if "analysis" not in st.session_state:
     st.session_state.analysis = None
@@ -155,7 +155,7 @@ else:
 <div class="crius-card">
   <div class="metric-label">Macro signal</div>
   <div style="margin-top:8px;">{badge(analysis["signal"], analysis["signal_label"])}</div>
-  <div class="metric-hint" style="margin-top:10px;">Thresholds · Bull &gt; +0.20 · Bear &lt; −0.20 · V3 58-feat AUX</div>
+  <div class="metric-hint" style="margin-top:10px;">Thresholds · Bull &gt; +0.20 · Bear &lt; −0.20 · V1 encoder, 36 features</div>
 </div>
 """, unsafe_allow_html=True)
     with c2:
@@ -173,7 +173,7 @@ else:
 <div class="crius-card">
   <div class="metric-label">Pred 8D return</div>
   <div class="metric-value">{pr_txt}</div>
-  <div class="metric-hint">Stock head · Graph V3 · time-major honest</div>
+  <div class="metric-hint">Stock head V1</div>
 </div>
 """, unsafe_allow_html=True)
     with c4:
@@ -215,18 +215,16 @@ else:
             st.dataframe(df, use_container_width=True, hide_index=True)
             st.caption("Drift = (1+pred_8D)^(1/8)−1 per day — illustrative, not a forecast.")
         with dc2:
-            st.markdown('<div class="metric-label">Macro correlations (60D rolling in model, full-window here)</div>', unsafe_allow_html=True)
-            corrs = analysis.get("macro_correlations") or {}
-            if corrs:
-                import pandas as pd
-                rows = sorted(corrs.items(), key=lambda x: abs(x[1]), reverse=True)
-                df2 = pd.DataFrame(rows, columns=["anchor", "r"])
-                df2["r"] = df2["r"].map(lambda x: f"{x:+.3f}")
-                # highlight admission
-                max_abs = max(abs(v) for v in corrs.values()) if corrs else 0
-                verdict = "ADMITTED" if max_abs >= 0.25 else "REJECTED"
-                st.dataframe(df2, use_container_width=True, hide_index=True)
-                st.markdown(f'<span class="pill" style="margin-top:8px;">Max |r| {max_abs:.2f} · {verdict} (thr 0.25) · score = best_corr × pred</span>', unsafe_allow_html=True)
+            st.markdown('<div class="metric-label">Macro correlations · last 60 days (same test as the gate)</div>', unsafe_allow_html=True)
+            link = analysis["corr_link"]
+            import pandas as pd
+            rows = sorted(link["corrs"].items(), key=lambda x: abs(x[1]), reverse=True)
+            df2 = pd.DataFrame(rows, columns=["anchor", "r"])
+            df2["r"] = df2["r"].map(lambda x: f"{x:+.3f}")
+            verdict = "ADMITTED" if link["admitted"] else "REJECTED"
+            st.dataframe(df2, use_container_width=True, hide_index=True)
+            st.markdown(f'<span class="pill" style="margin-top:8px;">Max |r| {abs(link["corr"]):.2f} ({link["anchor"]}) · p={link["p_value"]:.3f} · {verdict}</span>', unsafe_allow_html=True)
+            st.caption("Admitted = |r| ≥ 0.25 and p ≤ 0.05 after testing all 8 anchors. Same-day co-movement, not a forecast.")
             # pred dist
             pd_conf = analysis.get("pred_confidence")
             pd_std = analysis.get("pred_std")
@@ -236,6 +234,6 @@ else:
 
     st.markdown("""
 <div style="margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); color:#62666d; font-size: 12px; text-align:center;">
-⚠ Projection is illustrative only — not financial advice · Crius V3 · 8 anchors · signal × volatility drift · DT1 hybrid gate: |corr|<0.25 → veto, score=corr×pred → sign decides
+⚠ Projection is illustrative only — not financial advice · Crius · 8 anchors · signal × volatility drift · gate: link must beat chance (p ≤ 0.05), then the stock forecast decides direction
 </div>
 """, unsafe_allow_html=True)

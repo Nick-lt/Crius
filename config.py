@@ -16,7 +16,9 @@ MODEL_PATH = "outputs/models/macro_forecaster/best.pt"
 STOCK_HEAD_PATH = "outputs/models/stock_heads/best_hit.pt"  # hit-rate-optimized; use best.pt for lower MSE
 CHARTS_DIR = "outputs/charts"
 
-# 7 macro symbols + VIX as 8th feature → n_features = 7*5 + 1 = 36
+# 8 anchors for correlations, charts and the V3 encoder (58 features).
+# The V1 model behind get_signal()/main.py uses only the first 7 (7*5 + VIX = 36);
+# its list lives in finetune/dataset_macro.py.
 MACRO_SYMBOLS = ['SPY', 'IWM', 'TLT', 'IEF', 'HYG', 'GLD', 'UUP', 'XLE']
 MACRO_DISPLAY_NAMES = {
     'SPY': 'S&P 500 (SPY)',

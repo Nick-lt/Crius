@@ -9,7 +9,7 @@ Usage:
 
 Reports:
   - Per-stock & aggregate MSE, MAE, Hit Rate
-  - 95% Wilson confidence interval for Hit Rate
+  - Edge over always-up with a date-block bootstrap CI, rank IC, portfolio Sharpe
   - Test period date range & market regime (SPY return)
   - Per-stock sample sizes
 """
@@ -22,43 +22,15 @@ import argparse
 import numpy as np
 import torch
 from torch.utils.data import Subset, DataLoader
-from math import sqrt
 
 import config
 import fetch_data
 from model.macro_forecaster import MacroForecaster
 from model.stock_head import StockHead
 from finetune.dataset_macro import StockMacroDataset, MACRO_SYMBOLS
-from scipy.stats import spearmanr, norm
-
-
-def _split_indices(dataset, val_frac, test_frac, purge_gap: int = 0):
-    """Replicate the same three-way split used during training.
-    If purge_gap>0, drops `purge_gap` windows around each cut to avoid
-    information leakage from overlapping lookbacks (purged CV).
-    """
-    by_stock = {}
-    for i in range(len(dataset)):
-        sid = dataset._stock_idxs[i]
-        by_stock.setdefault(sid, []).append(i)
-    train_idx, val_idx, test_idx = [], [], []
-    for stock_id, indices in by_stock.items():
-        sorted_idx = sorted(indices, key=lambda i: dataset._window_idxs[i])
-        n = len(sorted_idx)
-        val_cut = max(1, int(n * (1 - val_frac - test_frac)))
-        test_cut = max(1, int(n * (1 - test_frac)))
-        # purge windows straddling the cuts
-        if purge_gap > 0:
-            val_start = min(val_cut + purge_gap, n)
-            test_start = min(test_cut + purge_gap, n)
-            train_idx.extend(sorted_idx[:val_cut])
-            val_idx.extend(sorted_idx[val_start:test_cut])
-            test_idx.extend(sorted_idx[test_start:])
-        else:
-            train_idx.extend(sorted_idx[:val_cut])
-            val_idx.extend(sorted_idx[val_cut:test_cut])
-            test_idx.extend(sorted_idx[test_cut:])
-    return train_idx, val_idx, test_idx
+from scipy.stats import spearmanr
+from eval_stats import evaluate_predictions, format_report
+from finetune.splits import SPLIT_ID, split_stock_dataset
 
 
 def _compute_momentum_baseline(micro_df, pred_date, lookback_days=20):
@@ -70,22 +42,10 @@ def _compute_momentum_baseline(micro_df, pred_date, lookback_days=20):
     return float(returns.mean())
 
 
-def wilson_ci(hit_rate, n, z=1.96):
-    """Wilson score interval for binomial proportion."""
-    if n == 0:
-        return 0, 0
-    p = hit_rate
-    denom = 1 + z*z/n
-    centre = (p + z*z/(2*n)) / denom
-    margin = z * sqrt((p*(1-p)/n + z*z/(4*n*n))) / denom
-    return centre - margin, centre + margin
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mse', action='store_true', help='Use MSE-optimal checkpoint (default: hit-optimized)')
     parser.add_argument('--fee-bps', type=float, default=0.0, help='One-way fee in basis points (e.g. 5 = 0.05%%). Applied round-trip to PnL.')
-    parser.add_argument('--purged', action='store_true', help='Purged split: drop PRED_LEN windows around train/val/test cuts')
     parser.add_argument('--threshold', type=float, default=0.0, help='Only trade if |pred| > threshold (e.g. 0.005 = 0.5%%). Filters low-conviction signals.')
     args = parser.parse_args()
 
@@ -132,9 +92,11 @@ def main():
     # 4. Build dataset and replicate the three-way split
     dataset = StockMacroDataset(macro_data, vix_series, micro_data,
                                 lookback=config.LOOKBACK, pred_len=config.PRED_LEN)
-    purge_gap = config.PRED_LEN if args.purged else 0
-    _, _, test_idx = _split_indices(dataset, val_frac=0.15, test_frac=0.15, purge_gap=purge_gap)
-    print(f"  Total samples: {len(dataset)}  Test samples: {len(test_idx)}" + (" (purged)" if purge_gap else ""))
+    _, _, test_idx = split_stock_dataset(dataset)
+    print(f"  Total samples: {len(dataset)}  Test samples: {len(test_idx)}")
+    if ckpt.get('split') != SPLIT_ID:
+        print("  WARNING: checkpoint predates the shared split. Its encoder was early-stopped on\n"
+              "  this very test period, so the numbers below are optimistic. Retrain both models.")
 
     # 5. Verify test set integrity via date match
     saved_dates_set = set(ckpt['test_dates'])
@@ -234,96 +196,25 @@ def main():
         ratio = f"{ml_mse / mom_mse:.3f}x" if mom_mse > 0 else "N/A"
         print(f"  {sym:>8} {len(actual):>5d} {ml_mse:>10.6f} {mom_mse:>10.6f} {ratio:>10} {ml_hit:>9.1f}% {mom_hit:>9.1f}%")
 
-    # 9. Aggregate with confidence intervals
+    # 9. Aggregate: intervals resample whole blocks of dates, because overlapping
+    #    8-day windows on 18 correlated stocks are far from independent.
     print("\n" + "=" * 66)
-    print("  AGGREGATE (all stocks pooled)")
+    print("  AGGREGATE (95% CI, date-block bootstrap)")
     print("=" * 66)
-    actual_all = test_actuals
-    ml_pred_all = test_ml_preds
-    mom_pred_all = test_mom_preds
-
-    ml_mse_agg = float(np.mean((ml_pred_all - actual_all)**2))
-    mom_mse_agg = float(np.mean((mom_pred_all - actual_all)**2))
-    ml_mae_agg = float(np.mean(np.abs(ml_pred_all - actual_all)))
-    mom_mae_agg = float(np.mean(np.abs(mom_pred_all - actual_all)))
-    ml_hit_agg = float(np.mean((ml_pred_all > 0) == (actual_all > 0)))
-    mom_hit_agg = float(np.mean((mom_pred_all > 0) == (actual_all > 0)))
-    naive_hit = float(np.mean(actual_all > 0))
-
-    n_total = len(actual_all)
-    ml_ci_lo, ml_ci_hi = wilson_ci(ml_hit_agg, n_total)
-    mom_ci_lo, mom_ci_hi = wilson_ci(mom_hit_agg, n_total)
-
-    print(f"  Samples: {n_total}")
-    print(f"  ML MSE:    {ml_mse_agg:.6f}")
-    print(f"  Mom MSE:   {mom_mse_agg:.6f}")
-    print(f"  ML MAE:    {ml_mae_agg:.4f}")
-    print(f"  Mom MAE:   {mom_mae_agg:.4f}")
-    print(f"  ML Hit%:   {ml_hit_agg*100:.1f}%  (95% CI: {ml_ci_lo*100:.1f}%–{ml_ci_hi*100:.1f}%)")
-    print(f"  Mom Hit%:  {mom_hit_agg*100:.1f}%  (95% CI: {mom_ci_lo*100:.1f}%–{mom_ci_hi*100:.1f}%)")
-    print(f"  Naive%s:   {naive_hit*100:.1f}%  (always predict up)")
-
-    # 10. Trading simulation
-    print("\n" + "=" * 66)
-    print("  TRADING SIMULATION (long if pred>0, short if pred<0)")
-    if args.fee_bps > 0 or args.threshold > 0:
-        print(f"  [fee={args.fee_bps}bps one-way | threshold={args.threshold:.4f} | purged={args.purged}]")
-    print("=" * 66)
-
-    fee = args.fee_bps / 10000.0  # bps -> fraction
-
-    def simulate_pnl(preds, actuals, fee_oneway=0.0, thresh=0.0):
-        # fee applied round-trip: subtract 2*fee from each trade's pnl
-        # thresh: only trade if |pred| > thresh; otherwise pnl=0, no fee
-        pos = np.sign(preds)
-        if thresh > 0:
-            mask = np.abs(preds) > thresh
-            pos = pos * mask  # 0 where low conviction -> no trade, no fee
-            pnl = pos * actuals - np.abs(pos) * 2 * fee_oneway
-            # for Sharpe, keep zeros for filtered trades (dilutes but honest)
-        else:
-            pnl = pos * actuals - 2 * fee_oneway  # fee every trade
-            # when fee>0 but no thresh, even losing trades pay fee
-            if fee_oneway == 0:
-                pnl = pos * actuals
-        total = np.sum(pnl)
-        # Sharpe on filtered series: std includes zeros (honest)
-        sharpe = np.mean(pnl) / (np.std(pnl) + 1e-8) * np.sqrt(252 / config.PRED_LEN)
-        n_trades = int(np.sum(np.abs(pos) > 0))
-        hit = float(np.mean((np.sign(preds[mask]) == np.sign(actuals[mask])))) if thresh > 0 and n_trades > 0 else float(np.mean((np.sign(preds) == np.sign(actuals)))) if thresh == 0 else 0.0
-        return total, sharpe, np.cumsum(pnl), n_trades, hit
-
-    ml_total, ml_sharpe, _, ml_n, ml_hit_thr = simulate_pnl(ml_pred_all, actual_all, fee, args.threshold)
-    mom_total, mom_sharpe, _, mom_n, mom_hit_thr = simulate_pnl(mom_pred_all, actual_all, fee, args.threshold)
-
-    print(f"  {'':>15} {'ML Head':>12} {'Momentum':>12}")
-    print(f"  {'Cumulative PnL':>15} {ml_total:>+12.4f} {mom_total:>+12.4f}")
-    print(f"  {'Annual Sharpe':>15} {ml_sharpe:>+12.2f} {mom_sharpe:>+12.2f}")
-    if args.fee_bps > 0 or args.threshold > 0:
-        print(f"  {'Trades taken':>15} {ml_n:>12d} {mom_n:>12d}  (of {len(actual_all)} windows)")
-        if args.threshold > 0:
-            print(f"  {'Hit @thresh':>15} {ml_hit_thr*100:>11.1f}% {mom_hit_thr*100:>11.1f}%")
-
-    print("\n  Stock-level Sharpe:")
-    for r in sorted(all_results, key=lambda x: x['spearman'], reverse=True):
-        ml_s, _, _, _, _ = simulate_pnl(
-            test_ml_preds[np.array(test_stock_names) == r['symbol']],
-            test_actuals[np.array(test_stock_names) == r['symbol']],
-            fee, args.threshold
-        )
-        mom_s, _, _, _, _ = simulate_pnl(
-            test_mom_preds[np.array(test_stock_names) == r['symbol']],
-            test_actuals[np.array(test_stock_names) == r['symbol']],
-            fee, args.threshold
-        )
-        hit_lo, hit_hi = wilson_ci(r['ml_hit'] / 100, r['n'])
-        print(f"    {r['symbol']:>8}: ML={ml_s:+7.4f}  Mom={mom_s:+7.4f}  "
-              f"Hit={r['ml_hit']:.1f}%  CI=({hit_lo*100:.1f}–{hit_hi*100:.1f})  "
-              f"Spearman={r['spearman']:+.3f}  (n={r['n']})")
-
-    print("\n" + "=" * 66)
-    print("  DONE")
-    print("=" * 66)
+    for name, p in (('ML', test_ml_preds), ('Momentum', test_mom_preds)):
+        print(f"  {name:<9} MSE {np.mean((p - test_actuals)**2):.6f}  MAE {np.mean(np.abs(p - test_actuals)):.4f}")
+    print(f"  {'Zero':<9} MSE {np.mean(test_actuals**2):.6f}  MAE {np.mean(np.abs(test_actuals)):.4f}  (predicts no move)\n")
+    for name, p in (('ML', test_ml_preds), ('Momentum', test_mom_preds),
+                    ('Always up', np.ones_like(test_ml_preds))):
+        for thr in sorted({0.0, args.threshold}):
+            if thr and name == 'Always up':
+                continue
+            m = evaluate_predictions(p, test_actuals, actual_test_dates, config.PRED_LEN,
+                                     fee_bps=args.fee_bps, thr=thr)
+            print("  " + format_report(f"{name}" + (f" |pred|>{thr}" if thr else ""), m))
+    print("\n  'edge' = hit rate minus always predicting up on the same samples.")
+    print("  'skill' = the same, corrected for how often the model says up; robust to drift.")
+    print("  Only a CI that excludes 0 is evidence.")
 
 
 if __name__ == "__main__":

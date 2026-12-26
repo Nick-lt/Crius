@@ -9,7 +9,9 @@ N_FEATURES_V3 = 58  # 8*6=48 OHLCV+ret (42+6? actually 8*6=48) +2 VIX +8 corr =5
 
 _GLOBAL_CORR_CACHE = {}
 def _get_global_corr(macro_data, common_idx, corr_window=60):
-    key = (len(common_idx), corr_window, tuple(MACRO_SYMBOLS))
+    # length alone is not enough: the same-length window one day later would hit stale data
+    key = (common_idx[0], common_idx[-1], len(common_idx), corr_window,
+           tuple(float(macro_data[s]['close'].loc[common_idx].sum()) for s in MACRO_SYMBOLS))
     if key in _GLOBAL_CORR_CACHE:
         return _GLOBAL_CORR_CACHE[key]
     # raw daily returns aligned to common_idx

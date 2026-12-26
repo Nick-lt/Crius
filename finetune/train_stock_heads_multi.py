@@ -23,6 +23,7 @@ import fetch_data
 from model.macro_forecaster import MacroForecaster
 from model.stock_head_multi import StockHeadMulti
 from finetune.dataset_multi import StockMacroDatasetMulti
+from finetune.splits import SPLIT_ID, split_stock_dataset
 
 EPOCHS = 80
 BATCH_SIZE = 64
@@ -30,32 +31,9 @@ LR = 2e-3
 WEIGHT_DECAY = 1e-4
 EMBED_L2 = 1e-3
 EMBED_DROPOUT = 0.15
-VAL_FRACTION = 0.15
-TEST_FRACTION = 0.15
 PATIENCE = 10
 BCE_LAMBDA = 0.05
 BCE_TEMP = 10.0
-
-
-def _split_indices(dataset, val_frac, test_frac):
-    by_stock = {}
-    for i in range(len(dataset)):
-        sid = dataset._stock_idxs[i]
-        by_stock.setdefault(sid, []).append(i)
-    train_idx, val_idx, test_idx, test_dates = [], [], [], []
-    for sid, indices in by_stock.items():
-        sorted_idx = sorted(indices, key=lambda i: dataset._window_idxs[i])
-        n = len(sorted_idx)
-        val_cut = max(1, int(n * (1 - val_frac - test_frac)))
-        test_cut = max(1, int(n * (1 - test_frac)))
-        train_idx.extend(sorted_idx[:val_cut])
-        val_idx.extend(sorted_idx[val_cut:test_cut])
-        test_idx.extend(sorted_idx[test_cut:])
-        for j in sorted_idx[test_cut:]:
-            wpos = dataset._window_idxs[j]
-            pred_date = dataset._common_idx[wpos + dataset.lookback]
-            test_dates.append(str(pred_date.date()))
-    return train_idx, val_idx, test_idx, test_dates
 
 
 def main():
@@ -91,7 +69,9 @@ def main():
     dataset = StockMacroDatasetMulti(macro_data, vix_series, micro_data,
                                      lookback=config.LOOKBACK, horizons=horizons)
     print(f"Total samples: {len(dataset)}")
-    train_idx, val_idx, test_idx, test_dates = _split_indices(dataset, VAL_FRACTION, TEST_FRACTION)
+    train_idx, val_idx, test_idx = split_stock_dataset(dataset)
+    test_dates = [str(dataset._common_idx[dataset._window_idxs[i] + dataset.lookback].date())
+                  for i in test_idx]
     print(f"Train {len(train_idx)} Val {len(val_idx)} Test {len(test_idx)}")
 
     train_set = Subset(dataset, train_idx)
@@ -137,7 +117,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ckpt_meta = dict(symbol_names=dataset.symbol_names, horizons=horizons,
-                     d_model=64, embed_dim=16, test_dates=test_dates,
+                     d_model=64, embed_dim=16, split=SPLIT_ID, test_dates=test_dates,
                      n_test=len(test_idx), n_val=len(val_idx), n_train=len(train_idx))
 
     for epoch in range(1, EPOCHS + 1):

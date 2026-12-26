@@ -7,6 +7,7 @@ trading scripts (config.MODE == "support").
 """
 
 import config
+import corr_verify
 import fetch_data
 import run_model
 import project_micro
@@ -31,6 +32,10 @@ def _run_pipeline(micro_symbol: str):
     signal = run_model.predict_signal(model, tensor)
 
     correlations = project_micro.macro_correlations(micro_df, macro_data)
+
+    macro_rets = corr_verify.returns_frame(macro_data, vix_series.index)
+    micro_ret = corr_verify.returns_frame({micro_symbol: micro_df}, vix_series.index)[micro_symbol]
+    link = corr_verify.verify_link(micro_ret, macro_rets)
 
     encoder, stock_head, sym_to_idx = run_model.load_stock_head()
     pred_return = None
@@ -61,6 +66,7 @@ def _run_pipeline(micro_symbol: str):
         'vix': float(vix_series.iloc[-1]),
         'projected_prices': projected.tolist(),
         'macro_correlations': correlations,
+        'corr_link': link.to_dict(),
         'pred_return': pred_return,
         'pred_dist': pred_dist,  # {'mean','std','confidence','samples'} or None
         'pred_std': pred_dist['std'] if pred_dist else None,
@@ -94,7 +100,8 @@ def get_full_analysis(micro_symbol: str) -> dict:
             'micro_chart': str,       # file path
             'vix': float,             # current VIX
             'projected_prices': list, # pred_len future price estimates
-            'macro_correlations': dict,# {symbol: pearson_r}
+            'macro_correlations': dict,# {symbol: pearson_r}, full fetched history
+            'corr_link': dict,        # 60d verdict: anchor, corr, p_value, admitted, corrs
             'pred_return': float,     # ML-predicted PRED_LEN return or None
             'pred_dist': dict|None,   # {'mean','std','confidence','samples'}
             'pred_std': float|None,   # uncertainty (MC dropout std)

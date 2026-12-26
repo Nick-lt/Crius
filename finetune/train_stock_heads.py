@@ -27,6 +27,7 @@ import config
 import fetch_data
 from model.macro_forecaster import MacroForecaster
 from model.stock_head import StockHead
+from finetune.splits import SPLIT_ID, split_stock_dataset
 from finetune.dataset_macro import StockMacroDataset
 
 
@@ -37,42 +38,9 @@ LR = 2e-3
 WEIGHT_DECAY = 1e-4
 EMBED_L2 = 1e-3       # L2 penalty on the embedding matrix specifically
 EMBED_DROPOUT = 0.15  # zero-out embedding during training
-VAL_FRACTION = 0.15
 PATIENCE = 10
 BCE_LAMBDA = 0.05     # weight for BCE direction loss (0 = pure MSE)
 BCE_TEMP = 10.0       # temperature scaling for BCE logits
-VAL_FRACTION = 0.15   # fraction of each stock's windows for validation
-TEST_FRACTION = 0.15  # fraction for held-out test set (never used in training)
-
-
-def _split_indices(dataset: StockMacroDataset, val_frac: float, test_frac: float):
-    """
-    Three-way time-split within each stock, sorted by time.
-    Returns (train_idx, val_idx, test_idx, test_dates).
-    test_dates: list of actual prediction dates for test samples.
-    """
-    by_stock = {}
-    for i in range(len(dataset)):
-        sid = dataset._stock_idxs[i]
-        by_stock.setdefault(sid, []).append(i)
-
-    train_idx, val_idx, test_idx = [], [], []
-    test_dates = []
-    for stock_id, indices in by_stock.items():
-        sorted_idx = sorted(indices, key=lambda i: dataset._window_idxs[i])
-        n = len(sorted_idx)
-        val_cut = max(1, int(n * (1 - val_frac - test_frac)))
-        test_cut = max(1, int(n * (1 - test_frac)))
-        train_idx.extend(sorted_idx[:val_cut])
-        val_idx.extend(sorted_idx[val_cut:test_cut])
-        test_idx.extend(sorted_idx[test_cut:])
-        # Record prediction dates for test samples
-        for i in sorted_idx[test_cut:]:
-            wpos = dataset._window_idxs[i]
-            pred_date = dataset._common_idx[wpos + dataset.lookback]
-            test_dates.append(str(pred_date.date()))
-
-    return train_idx, val_idx, test_idx, test_dates
 
 
 def main():
@@ -112,7 +80,9 @@ def main():
                                 lookback=config.LOOKBACK, pred_len=config.PRED_LEN)
     print(f"Total samples: {len(dataset)}")
 
-    train_idx, val_idx, test_idx, test_dates = _split_indices(dataset, VAL_FRACTION, TEST_FRACTION)
+    train_idx, val_idx, test_idx = split_stock_dataset(dataset)
+    test_dates = [str(dataset._common_idx[dataset._window_idxs[i] + dataset.lookback].date())
+                  for i in test_idx]
     train_set = Subset(dataset, train_idx)
     val_set = Subset(dataset, val_idx)
     print(f"Train: {len(train_set)}  Val: {len(val_set)}  Test (held out): {len(test_idx)}")
@@ -145,6 +115,7 @@ def main():
         'd_model': 64,
         'embed_dim': 16,
         'test_dates': test_dates,
+        'split': SPLIT_ID,
         'n_test': len(test_idx),
         'n_val': len(val_idx),
         'n_train': len(train_idx),

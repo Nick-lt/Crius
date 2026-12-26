@@ -13,6 +13,7 @@ from model.macro_forecaster import MacroForecaster
 from model.stock_head_multi import StockHeadMulti
 from finetune.dataset_multi_v2 import StockMacroDatasetMultiV2
 from finetune.dataset_macro_v2 import N_FEATURES_V2
+from finetune.splits import SPLIT_ID, split_stock_dataset
 
 EPOCHS=80
 BATCH_SIZE=64
@@ -20,27 +21,9 @@ LR=2e-3
 WEIGHT_DECAY=1e-4
 EMBED_L2=1e-3
 EMBED_DROPOUT=0.15
-VAL_FRACTION=0.15
-TEST_FRACTION=0.15
 PATIENCE=10
 BCE_LAMBDA=0.05
 BCE_TEMP=10.0
-
-def _split_indices(ds, val_frac, test_frac):
-    by_stock={}
-    for i in range(len(ds)):
-        by_stock.setdefault(ds._stock_idxs[i], []).append(i)
-    train_idx, val_idx, test_idx, test_dates=[],[],[],[]
-    for sid, idxs in by_stock.items():
-        s=sorted(idxs, key=lambda i: ds._window_idxs[i])
-        n=len(s)
-        val_cut=max(1,int(n*(1-val_frac-test_frac)))
-        test_cut=max(1,int(n*(1-test_frac)))
-        train_idx.extend(s[:val_cut]); val_idx.extend(s[val_cut:test_cut]); test_idx.extend(s[test_cut:])
-        for j in s[test_cut:]:
-            wpos=ds._window_idxs[j]
-            test_dates.append(str(ds._common_idx[wpos+ds.lookback].date()))
-    return train_idx, val_idx, test_idx, test_dates
 
 def main():
     parser=argparse.ArgumentParser()
@@ -64,7 +47,8 @@ def main():
     print(len(micro_data),"symbols")
     ds=StockMacroDatasetMultiV2(macro_data, vix, micro_data, lookback=120, horizons=horizons)
     print("samples",len(ds))
-    tr_idx, va_idx, te_idx, te_dates=_split_indices(ds, VAL_FRACTION, TEST_FRACTION)
+    tr_idx, va_idx, te_idx=split_stock_dataset(ds)
+    te_dates=[str(ds._common_idx[ds._window_idxs[i]+ds.lookback].date()) for i in te_idx]
     print(f"Train {len(tr_idx)} Val {len(va_idx)} Test {len(te_idx)}")
     train_loader=DataLoader(Subset(ds, tr_idx), batch_size=BATCH_SIZE, shuffle=True)
     val_loader=DataLoader(Subset(ds, va_idx), batch_size=BATCH_SIZE, shuffle=False)
@@ -85,7 +69,7 @@ def main():
     print(f"Encoded {len(tr_f)}+{len(va_f)}")
     best_mse=float('inf'); best_hit=0; patience=0
     out_dir=Path("outputs/models/stock_heads"); out_dir.mkdir(parents=True, exist_ok=True)
-    meta=dict(symbol_names=ds.symbol_names, horizons=horizons, d_model=64, embed_dim=16, test_dates=te_dates, n_test=len(te_idx), n_val=len(va_idx), n_train=len(tr_idx), n_features=N_FEATURES_V2)
+    meta=dict(symbol_names=ds.symbol_names, horizons=horizons, d_model=64, embed_dim=16, split=SPLIT_ID, test_dates=te_dates, n_test=len(te_idx), n_val=len(va_idx), n_train=len(tr_idx), n_features=N_FEATURES_V2)
     for epoch in range(1, EPOCHS+1):
         head.train()
         perm=torch.randperm(len(tr_f)); cum=0

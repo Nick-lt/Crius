@@ -37,6 +37,7 @@ config.MODE = "support"
 
 import fetch_data
 import run_model
+from finetune.splits import time_split
 
 
 # ─── Crius Risk Config (mirroring riderkronos_v4.py) ────────────────────
@@ -56,6 +57,8 @@ MIN_TREND_STRENGTH = 5
 MAX_POSITIONS = 5
 MAX_SINGLE_POSITION_PCT = 0.30
 CAPITAL = 100_000.0  # starting capital
+STRIDE = 3           # simulate every 3rd trading day
+PERIODS_PER_YEAR = 252 / STRIDE
 TRAILING_ACTIVATION = 0.005
 TRAILING_ATR_MULT = 0.8
 TRAILING_ATR_MAX_PCT = 0.012
@@ -213,14 +216,11 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
     print(f"Common date range: {common_idx[0].date()} to {common_idx[-1].date()}")
     print(f"Total trading days: {len(common_idx)}")
 
-    # Use last 60% for backtest (skip initial training-like period)
-    test_start = len(common_idx) // 2
-    test_idx_range = range(config.LOOKBACK, len(common_idx))
-    # Only walk 1/3 of available test windows for speed
-    test_windows = list(test_idx_range)[::3]  # stride=3 reduces runtime
+    # Only the test block: on earlier dates the encoder has seen the answers.
+    _, _, test = time_split(len(common_idx) - config.LOOKBACK, gap=config.PRED_LEN)
+    test_windows = [config.LOOKBACK + i for i in test][::STRIDE]
     print(f"Backtest windows: {len(test_windows)}")
 
-    # 5. Walk forward
     # 5. Walk forward
     portfolio = []  # list of Position
     cash = CAPITAL  # start fully in cash
@@ -261,33 +261,19 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
         lookback_start = max(0, window_end - config.LOOKBACK)
         window_idx = common_idx[lookback_start:window_end]
 
-        if len(window_idx) < config.LOOKBACK // 2:
+        if len(window_idx) < config.LOOKBACK:
             if verbose:
                 print(f"  Skip {current_date.date()}: insufficient window")
             equity_curve.append(equity_curve[-1])
             crius_signals.append(0.0)
             continue
 
-        try:
-            # Build feature tensor
-            parts = []
-            for sym in config.MACRO_SYMBOLS:
-                df_slice = macro_data[sym].loc[window_idx][["open", "high", "low", "close", "volume"]]
-                normed = (df_slice - df_slice.mean()) / (df_slice.std() + 1e-8)
-                parts.append(normed.values)
-
-            x = np.concatenate(parts, axis=1)
-            vix_window = vix_series.loc[window_idx].values.reshape(-1, 1)
-            vix_norm = (vix_window - vix_window.mean()) / (vix_window.std() + 1e-8)
-            x = np.concatenate([x, vix_norm], axis=1)
-
-            tensor = torch.tensor(x, dtype=torch.float32).unsqueeze(0).to(device)
-            signal = run_model.predict_signal(model, tensor)
-            signal = float(np.clip(signal, -1.0, 1.0))
-        except Exception as e:
-            if verbose:
-                print(f"  Crius error at {current_date.date()}: {e}")
-            signal = 0.0
+        # Shared builder: an inline copy here used config's 8 symbols (41 features)
+        # against a 36-feature model, and a bare except turned every signal into 0.
+        tensor = run_model.build_feature_tensor(
+            {s: macro_data[s].loc[window_idx] for s in run_model.MACRO_SYMBOLS},
+            vix_series.loc[window_idx], lookback=config.LOOKBACK)
+        signal = float(np.clip(run_model.predict_signal(model, tensor), -1.0, 1.0))
 
         crius_signals.append(signal)
 
@@ -428,9 +414,9 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
     returns = equity_series.pct_change().dropna()
 
     total_return = (equity_series.iloc[-1] / equity_series.iloc[0] - 1) * 100
-    annual_return = ((equity_series.iloc[-1] / equity_series.iloc[0]) ** (252 / len(returns)) - 1) * 100 if len(returns) > 0 else 0
+    annual_return = ((equity_series.iloc[-1] / equity_series.iloc[0]) ** (PERIODS_PER_YEAR / len(returns)) - 1) * 100 if len(returns) > 0 else 0
 
-    sharpe = np.mean(returns) / (np.std(returns) + 1e-8) * np.sqrt(252)
+    sharpe = np.mean(returns) / (np.std(returns) + 1e-8) * np.sqrt(PERIODS_PER_YEAR)
 
     cummax = equity_series.cummax()
     drawdown = (equity_series - cummax) / cummax * 100

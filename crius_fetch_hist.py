@@ -8,8 +8,10 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import os, pandas as pd, numpy as np, torch
+import os, pickle, pandas as pd, numpy as np, torch
+from datetime import timedelta
 import config
+from corr_verify import ALPHA, gate_multiplier
 
 # cache file
 CACHE_CSV = Path(__file__).resolve().parent / "crius_signals_v2.csv"
@@ -100,65 +102,73 @@ def _signal_for_date(d):
     df = _SIGNALS
     mask = df["date"].astype(str) <= s
     if mask.any():
+        last = df.loc[mask, "date"].iloc[-1]
+        if (pd.Timestamp(s) - pd.Timestamp(last)).days > 5:
+            _warn_once(f"macro signal is stale (last {last}). Delete {CACHE_CSV.name} to rebuild")
         return float(df.loc[mask, "signal"].iloc[-1])
     return 0.0
 
-def crius_mult_for(sym: str, asof_date, thr=0.012, conf_thr=0.60, corr_thr=0.25):
+_CACHES = {}
+_WARNED = set()
+
+
+def _warn_once(msg):
+    if msg not in _WARNED:
+        _WARNED.add(msg)
+        print(f"[crius gate] WARNING: {msg}")
+
+
+def _cache(name):
+    if name not in _CACHES:
+        path = Path(__file__).resolve().parent / name
+        if path.exists():
+            with open(path, "rb") as f:
+                _CACHES[name] = pickle.load(f)
+        else:
+            _CACHES[name] = {}
+            _warn_once(f"{name} missing, that part of the gate is OFF")
+    return _CACHES[name]
+
+
+def _lookup(cache, sym, asof_date, max_age_days=5):
+    """Entry for asof_date, or the latest one before it (weekend, holiday)."""
+    for back in range(max_age_days + 1):
+        hit = cache.get((sym, asof_date - timedelta(days=back)))
+        if hit is not None:
+            return hit
+    return None
+
+
+def crius_mult_for(sym: str, asof_date, thr=0.012, conf_thr=0.60, corr_thr=0.25,
+                   alpha=ALPHA):
     """
-    Dynamic gate: jeśli |korelacja 60d vs dowolny duży anchor| < corr_thr -> veto (odrzucamy).
-    W przeciwnym razie: signed_score = best_corr * pred_8d, pozytywny -> skaluj base, negatywny -> veto.
-    Nie stałe korelacje — rolling 60d per (sym, date) z corr_cache_v3.pkl.
+    Long-only size multiplier for (sym, date).
+
+    1. Macro regime sets the base: bear 0, neutral 0.5, bull 1.
+    2. Link: the largest |60d corr| over 8 anchors must reach corr_thr AND have a
+       family-wise p-value <= alpha (sign-flip test, see corr_verify.py).
+    3. Direction: the stock's own predicted return must be >= thr.
+    4. Size: base * (0.7 + 0.3 |corr|).
+
+    No data for the date -> base (fail-open, as before), but with a warning.
     """
     sig = _signal_for_date(asof_date)
-    if sig < -0.20:
-        base = 0.0
-    elif sig < 0.20:
-        base = 0.5
-    else:
-        base = 1.0
+    base = 0.0 if sig < -0.20 else (0.5 if sig < 0.20 else 1.0)
     if base == 0.0:
         return 0.0
-    try:
-        import pickle
-        # corr cache (per micro vs 8 macro, 60d rolling) + micro pred cache
-        corr_path = Path(__file__).resolve().parent / "corr_cache_v3.pkl"
-        micro_path = Path(__file__).resolve().parent / "micro_cache_v2.pkl"
-        global _MICRO_CACHE, _CORR_CACHE
-        try:
-            _MICRO_CACHE
-        except NameError:
-            _MICRO_CACHE = pickle.load(open(micro_path,"rb")) if micro_path.exists() else {}
-        try:
-            _CORR_CACHE
-        except NameError:
-            _CORR_CACHE = pickle.load(open(corr_path,"rb")) if corr_path.exists() else {}
-        key = (sym, asof_date)
-        pred = _MICRO_CACHE.get(key, None)
-        corr_dict = _CORR_CACHE.get(key, None)
-        # 1) dynamic correlation gate
-        if corr_dict is not None:
-            best_macro, best_corr = max(corr_dict.items(), key=lambda kv: abs(kv[1]))
-            if abs(float(best_corr)) < corr_thr:
-                return 0.0  # poniżej progu — odrzucamy dla danego indeksu
-            # 2) signed score: korelacja * pred -> pozytywny/negatywny dla kupna
-            if pred is not None:
-                # słaby pred -> veto (jak wcześniej)
-                if abs(float(pred)) < thr:
-                    return 0.0
-                score = float(best_corr) * float(pred)
-                if score <= 0:
-                    return 0.0  # negatywny score dla longa -> veto
-                # pozytywny score -> skaluj base siłą korelacji (0.7..1.0 * base)
-                return float(base * (0.7 + 0.3 * abs(float(best_corr))))
-            else:
-                # brak pred, ale korelacja OK -> zwróć base skalowane korelacją
-                return float(base * (0.7 + 0.3 * abs(float(best_corr))))
-        # fallback: brak corr_cache -> stary gate |pred|>thr
-        if pred is not None and abs(float(pred)) < thr:
-            return 0.0
-    except Exception:
-        pass
-    return base
+
+    pred = _lookup(_cache("micro_cache_v2.pkl"), sym, asof_date)
+    pred = None if pred is None else float(pred)
+    corrs = _lookup(_cache("corr_cache_v3.pkl"), sym, asof_date)
+    if corrs is None:
+        _warn_once(f"no correlations for {sym} near {asof_date}: link not checked. "
+                   "Run build_corr_cache.py")
+        return 0.0 if pred is not None and pred < thr else base
+
+    corr = float(max(corrs.values(), key=abs))
+    p_value = _lookup(_cache("corr_pvalues_v1.pkl"), sym, asof_date)
+    admitted = abs(corr) >= corr_thr and (p_value is None or p_value <= alpha)
+    return gate_multiplier(pred, corr, admitted, base, thr)
 
 if __name__ == "__main__":
     _load_or_build()

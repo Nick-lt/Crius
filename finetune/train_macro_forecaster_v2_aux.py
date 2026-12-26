@@ -7,17 +7,16 @@ from torch.utils.data import DataLoader, Subset
 import fetch_data
 from model.macro_forecaster_aux import MacroForecasterAux
 from finetune.dataset_macro_v2_aux import MacroDatasetV2Aux, N_FEATURES_V2
-TRAIN_LOOKBACK_DAYS=1400; EPOCHS=60; BATCH_SIZE=64; LR=1e-4; WEIGHT_DECAY=1e-4; VAL_FRACTION=0.15; PATIENCE=8
-def _time_split(ds, val_frac):
-    order=sorted(range(len(ds)), key=lambda i: ds.common_idx[i+ds.lookback+ds.pred_len])
-    cutoff=int(len(order)*(1-val_frac)); return Subset(ds, order[:cutoff]), Subset(ds, order[cutoff:])
+from finetune.splits import time_split
+TRAIN_LOOKBACK_DAYS=1400; EPOCHS=60; BATCH_SIZE=64; LR=1e-4; WEIGHT_DECAY=1e-4; PATIENCE=8
 def main():
     device='cuda' if torch.cuda.is_available() else 'cpu'
     print(f"Device {device} n_features={N_FEATURES_V2} AUX")
     macro_data, vix = fetch_data.fetch_macro_data(lookback_days=TRAIN_LOOKBACK_DAYS)
     ds=MacroDatasetV2Aux(macro_data, vix, lookback=120, pred_len=8)
     print(f"Samples {len(ds)}")
-    tr, va=_time_split(ds, VAL_FRACTION); print(f"Train {len(tr)} Val {len(va)}")
+    i_tr, i_va, _ = time_split(len(ds), gap=8)   # last block = test, untouched
+    tr, va=Subset(ds, i_tr), Subset(ds, i_va); print(f"Train {len(tr)} Val {len(va)}")
     tr_loader=DataLoader(tr, batch_size=BATCH_SIZE, shuffle=True); va_loader=DataLoader(va, batch_size=BATCH_SIZE)
     model=MacroForecasterAux(n_features=N_FEATURES_V2, lookback=120, pred_len=8).to(device)
     print(f"Params {sum(p.numel() for p in model.parameters())}")

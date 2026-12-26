@@ -122,13 +122,14 @@ def test_signal_range():
 
 
 def test_feature_count_vs_model():
-    """Ensures config.MACRO_SYMBOLS length × 5 + 1 matches model's n_features."""
-    expected = len(config.MACRO_SYMBOLS) * 5 + 1
+    """The V1 model matches its own symbol list, and config still offers all of them."""
+    expected = len(MACRO_SYMBOLS) * 5 + 1
+    assert config.MACRO_SYMBOLS[:len(MACRO_SYMBOLS)] == MACRO_SYMBOLS
     model = MacroForecaster()
     assert model.n_features == expected, \
         f"Model n_features={model.n_features}, expected {expected} " \
-        f"(={len(config.MACRO_SYMBOLS)} symbols * 5 + 1)"
-    print(f"  PASS: n_features = {expected} = {len(config.MACRO_SYMBOLS)}*5+1")
+        f"(={len(MACRO_SYMBOLS)} symbols * 5 + 1)"
+    print(f"  PASS: n_features = {expected} = {len(MACRO_SYMBOLS)}*5+1")
 
 
 if __name__ == "__main__":
