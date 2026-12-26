@@ -99,7 +99,7 @@ def _set_gate(corr, pred, p=0.001, day=dt.date(2026, 6, 5), signal=.5):
     gate._SIGNALS_DICT = {str(day): signal}
     gate._CACHES = {'corr_cache_v3.pkl': {('X', day): {'SPY': .1, 'UUP': corr}},
                     'corr_pvalues_v1.pkl': {('X', day): p},
-                    'micro_cache_v2.pkl': {('X', day): pred}}
+                    'micro_cache_v4.pkl': {('X', day): pred}}
     return day
 
 
@@ -114,6 +114,10 @@ def test_live_gate():
         assert gate.crius_mult_for('X', d + dt.timedelta(days=2)) > .8            # Sunday
         assert gate.crius_mult_for('X', d + dt.timedelta(days=30)) == 1.0         # fail-open
         assert any('link not checked' in m for m in gate._WARNED)
+        gate._WARNED.clear()
+        d = _set_gate(.6, None)                                                   # model has no opinion
+        assert gate.crius_mult_for('X', d) > .8
+        assert any('direction NOT checked' in m for m in gate._WARNED)
     finally:
         gate._CACHES, gate._SIGNALS, gate._SIGNALS_DICT = {}, None, None
 

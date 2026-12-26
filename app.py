@@ -119,7 +119,7 @@ with st.sidebar:
     run_clicked = st.button("Run analysis  →", type="primary", use_container_width=True)
     st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
     with st.container(border=True):
-        st.markdown('<div class="metric-label">Model</div><div style="font-size:13px;color:#d0d6e0;">V1 macro encoder (36 features) + stock head</div>', unsafe_allow_html=True)
+        st.markdown('<div class="metric-label">Model</div><div style="font-size:13px;color:#d0d6e0;">Ridge regression, 8 anchors + VIX</div>', unsafe_allow_html=True)
         st.markdown('<div style="height:8px"></div><div class="metric-label">DT1 hybrid</div><div style="font-size:13px;color:#d0d6e0;">OFF by default · <span style="font-family:JetBrains Mono,monospace">DT1_CRIUS_VETO=1</span> + <span style="font-family:JetBrains Mono,monospace">DT1_CORR_THR=0.25</span></div>', unsafe_allow_html=True)
     st.caption("Tip: przetestuj mały ticker w polu Custom — gate sprawdzi, czy korelacja 60d z 8 kotwicami jest silniejsza niż przypadek.")
 
@@ -155,7 +155,7 @@ else:
 <div class="crius-card">
   <div class="metric-label">Macro signal</div>
   <div style="margin-top:8px;">{badge(analysis["signal"], analysis["signal_label"])}</div>
-  <div class="metric-hint" style="margin-top:10px;">Thresholds · Bull &gt; +0.20 · Bear &lt; −0.20 · V1 encoder, 36 features</div>
+  <div class="metric-hint" style="margin-top:10px;">Thresholds · Bull &gt; +0.20 · Bear &lt; −0.20</div>
 </div>
 """, unsafe_allow_html=True)
     with c2:
@@ -169,11 +169,13 @@ else:
     with c3:
         pr = analysis.get("pred_return")
         pr_txt = f"{pr:+.2%}" if pr is not None else "—"
+        pred_hint = ("Not in the trained model" if pr is None else "Model forecast"
+                     if analysis["pred_informed"] else "No usable signal · long-run average")
         st.markdown(f"""
 <div class="crius-card">
   <div class="metric-label">Pred 8D return</div>
   <div class="metric-value">{pr_txt}</div>
-  <div class="metric-hint">Stock head V1</div>
+  <div class="metric-hint">{pred_hint}</div>
 </div>
 """, unsafe_allow_html=True)
     with c4:
@@ -228,9 +230,10 @@ else:
             # pred dist
             pd_conf = analysis.get("pred_confidence")
             pd_std = analysis.get("pred_std")
+            conf_txt = "n/a (no usable signal)" if pd_conf is None else f"{pd_conf:.2f}"
             if pd_conf is not None or pd_std is not None:
                 st.markdown("<div style='height:10px'></div>", unsafe_allow_html=True)
-                st.markdown(f'<div class="metric-label">Uncertainty (MC dropout, n=20)</div><div style="font-size:13px;color:#d0d6e0;">std {pd_std:.4f} · confidence {pd_conf:.2f}</div>' if pd_std is not None else "", unsafe_allow_html=True)
+                st.markdown(f'<div class="metric-label">Uncertainty (50 refitted models)</div><div style="font-size:13px;color:#d0d6e0;">std {pd_std:.4f} · confidence {conf_txt}</div>' if pd_std is not None else "", unsafe_allow_html=True)
 
     st.markdown("""
 <div style="margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); color:#62666d; font-size: 12px; text-align:center;">

@@ -1,5 +1,8 @@
 # Crius — Macro/Micro Forecaster: Full Project Summary
 
+> **Historical.** This describes the original Transformer pipeline (7 anchors, 36 features). Since V4 the project runs on
+> `forecaster.py` (ridge regression). For the current state see `README.md` and `AGENTS.md`.
+
 ## 1. Purpose
 
 Live market visualization tool. Fetches 7 macro symbols + VIX via yfinance, runs a trained PyTorch Transformer encoder to produce a macro signal [-1,+1], then projects a stock's price trajectory over the next 8 trading days using either an ML head (trained stocks) or correlation-weighted momentum fallback (unknown stocks).

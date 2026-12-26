@@ -1,10 +1,11 @@
 """Dataset V3 — 50 macro feats + 8 rolling corr feats = 58, balanced (60d window, nie za losowo)."""
 import torch, numpy as np, pandas as pd
+import config
 from torch.utils.data import Dataset
 from finetune.item_cache import cached_item
 
 MACRO_SYMBOLS = ['SPY','IWM','TLT','IEF','HYG','GLD','UUP','XLE']
-WEIGHTS = {'SPY':0.30,'IWM':0.15,'TLT':-0.10,'IEF':-0.05,'HYG':0.15,'GLD':0.10,'UUP':-0.10,'XLE':0.08}
+WEIGHTS = config.MACRO_WEIGHTS
 N_FEATURES_V3 = 58  # 8*6=48 OHLCV+ret (42+6? actually 8*6=48) +2 VIX +8 corr =58
 # 8 symbols *6 =48, + VIX 2 =50, +8 corr =58
 

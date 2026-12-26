@@ -1,15 +1,15 @@
 # Crius — Macro/Micro Market Forecaster
 
-Live market visualization tool combining a PyTorch Transformer encoder macro model with per-stock ML heads for directional projections over an 8-day horizon. **V3 (2026-09-07): 58-feat (50 macro + 8×corr), dynamic correlation gate, Linear-grade UI.**
+Live market visualization tool with a verified correlation gate and a small regression model for 8-day projections. **V4: the Transformer is replaced by a ridge regression that says when it has no usable signal** (on current data: always, see [Results](#results-real-data-2017-12-to-2026-12)).
 
 ## Overview
 
-Crius fetches live market data via yfinance and runs two models:
+Crius fetches live market data via yfinance and runs one model file with two parts:
 
-1. **MacroForecasterAux** — Transformer encoder producing a macro regime signal [-1, +1] from **8 macro ETF** OHLCV series + VIX, plus 8× 60d rolling correlation vs SPY (58 features total)
-2. **StockHeadGraph** — per-stock head (embedding + shared trunk; its attention layer does not mix symbols) predicting raw 8-day forward return for 18 stocks
+1. **Macro signal** [-1, +1] — expected 8-day move of 8 weighted macro ETFs
+2. **Stock forecasts** — expected 1, 5 and 8-day return for 18 stocks
 
-`main.py`, the library API and the Streamlit app currently run the V1 encoder (36 features) and V1 stock head. V3 is used by `crius_fetch_hist.py` and the walk-forward test.
+Everything uses it: `main.py`, the library API, the Streamlit app, `crius_risk.py` and the DT1 gate.
 
 The output is two charts:
 - **Macro Overview** — z-score normalized close prices of all 8 macro ETFs + VIX · Linear dark
@@ -27,26 +27,25 @@ The output is two charts:
 - **DT1 hybrid**: `DT1_CORR_THR=0.25` (env, default). `DT1_CRIUS_VETO=0` OFF by default (fail-open).
 - **Backtest**: the original V3 figures were partly in-sample. See [Results](#results-real-data-2017-12-to-2026-12).
 
-## Model Architecture
+## Model
 
 ```
-MacroForecasterAux (164k params, V3)
-  Linear(58→64) + Positional Embedding
-  → 3-layer TransformerEncoder (batch_first, d_model=64, nhead=4)
-  → LayerNorm + mean-pool over time
-  → head → Tanh → scalar [-1, +1]
-  → aux_head → 2 logits (SPY dir, IWM dir) — BCE 0.3/0.2 during training
-
-StockHeadGraph (30k params, encoder frozen, time-major split)
-  Per-stock Embedding(18→16) + Embedding Dropout
-  → concat([encoder_repr(64), stock_embed(16)]) → [80]
-  → MultiheadAttention(80, nhead=4) over a length-1 sequence + LayerNorm (no cross-symbol mixing)
-  → Trunk Linear(80→32)→GELU→Linear(32→32)
-  → 3 heads → [r1, r5, r8] raw returns
-
-Legacy (V2/V1):
-  StockHead (1.5k) / StockHeadMulti (4k) — 36/44 feat
+features   8 anchors x moves over 5/20/60 days, in units of their own volatility
+           + VIX level and 5-day change
+           + the stock's own moves over 5/20/60 days and its volatility change
+model      one ridge regression per target, shared by all 18 stocks, own average per stock
+strength   chosen by 5-block cross-validation; features must clearly pay for themselves,
+           otherwise the forecast is just the stock's long-run average (`informed = False`)
+spread     50 refits on resampled blocks of days
 ```
+
+Training takes seconds and needs no GPU. `forecaster.py` is the only entry point.
+
+**Why not the Transformer?** It has 164,000 parameters for about 280 independent 8-day periods. Its errors on the
+untouched test block were 3-12% larger than those of a constant. On three simulated markets with a strong, known
+trend its error was 0.97, 1.55 and 1.04 times that of a constant; a plain ridge got 0.63, 1.03 and 0.54.
+The Transformer code (`run_model.py`, `model/macro_forecaster*.py`, `finetune/train_macro_*`, ...) is kept
+only so `walk_forward.py` can reproduce the comparison.
 
 ## Results (real data, 2017-12 to 2026-12)
 
@@ -63,9 +62,15 @@ Walk-forward, every model retrained on the past only, scored on 2021-11 to 2026-
 | Thesis: stock follows its anchors, no training | 50.2% | -0.1 (-2.1 to +1.9) | 0.08 |
 | Ridge, macro + stock + correlation features | 52.9% | +0.5 (-0.4 to +1.3) | 0.51 |
 | V3 Transformer + head, average of 3 seeds | 51.2% | +0.4 (-3.5 to +4.4) | 0.50 |
+| **V4, the model in use** | 52.8% | 0 | 0.60 |
 
 *Skill* is the hit rate minus what the same mix of up/down calls would score by chance.
 Zero inside the interval means no evidence. V3 here uses the corrected split and loss. Full output: [`reports/walk_forward.txt`](reports/walk_forward.txt).
+
+**V4 equals "always up" because it found no usable feature on any of these days**, at any horizon, and so
+predicts each stock's average ([`reports/backtest.txt`](reports/backtest.txt)). That is the point: it does not invent a
+direction. It is not blind: on simulated markets it uses a lead with correlation 0.20 in 75% of cases, though only 29%
+at 0.08, so a faint effect could still be missed.
 
 ### Why the earlier numbers were higher
 
@@ -117,14 +122,18 @@ Features: **58 = 50 macro (8×6 OHLCV+ret + VIX 2) + 8× rolling 60d corr vs SPY
 1. **Regime** sets the base: bear 0, neutral 0.5, bull 1.
 2. **Link**: the largest 60-day |corr| over 8 anchors must be >= 0.25 *and* have p <= 0.05 against
    randomly signed returns, counting all 8 anchors (`corr_verify.py`).
-3. **Direction**: the stock's own predicted return must be >= 0.012.
+3. **Direction**: the stock's own predicted return must be >= 0.012. Skipped, with a warning, when the model
+   has no usable signal: "I don't know" is not "down".
 4. **Size**: `base * (0.7 + 0.3 * |corr|)`.
 
 The V3 rule used `corr * pred > 0` for step 3. As `pred` is already the stock's own return, that
 bought predicted *falls* whenever the strongest anchor was negatively correlated. The fix is a matter
 of logic: in the walk-forward neither version picks better entries than chance.
 
-Run `python build_corr_cache.py` daily. Dates without data still fall back to the base, now with a warning.
+**In practice today** the signal is always neutral and no stock forecast is usable, so the gate comes down to:
+half size, and only for stocks with a verified link.
+
+Run `python build_corr_cache.py` and `python build_forecast_cache.py` daily. Dates without data still fall back to the base, now with a warning.
 
 ## Quick Start
 
@@ -132,13 +141,10 @@ Run `python build_corr_cache.py` daily. Dates without data still fall back to th
 # 1. Install dependencies
 pip install -r requirements.txt
 
-# 2. Train the macro forecaster
-python -m finetune.train_macro_forecaster
+# 2. Train (seconds, no GPU)
+python finetune/train_ridge.py
 
-# 3. (Optional) Train stock heads
-python -m finetune.train_stock_heads
-
-# 4. Run visualizer
+# 3. Run visualizer
 python main.py
 
 # Or Streamlit dashboard
@@ -151,7 +157,11 @@ python verify_correlations.py
 python walk_forward.py --no-net
 python walk_forward.py
 
-# Run backtest
+# Refresh the DT1 gate's data (daily)
+python build_corr_cache.py
+python build_forecast_cache.py
+
+# Out-of-sample backtest of the model in use
 python backtest.py
 
 # Run tests
@@ -173,7 +183,7 @@ analysis = get_full_analysis("NVDA")          # dict with signal, vix, charts, p
 ## Requirements
 
 - Python 3.10+
-- PyTorch (CUDA optional, auto-detected)
+- PyTorch, only for the old Transformer code and its tests
 - yfinance, pandas, numpy, matplotlib, streamlit, scipy
 
 ## License

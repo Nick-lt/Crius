@@ -1,7 +1,7 @@
 # AGENTS.md — Crius Macro/Micro Forecaster
 
 ## Project Overview
-Python project for live macro/micro market visualization. Fetches live data via yfinance, runs a trained PyTorch Transformer model (MacroForecaster) for a macro signal [-1, +1], then generates two charts:
+Python project for live macro/micro market visualization. Fetches live data via yfinance, runs a ridge regression (`forecaster.py`) for a macro signal [-1, +1] and stock forecasts, then generates two charts:
 1. Macro overview (z-score normalized OHLCV for 7 macro symbols + VIX)
 2. Micro projection (historical + signal-informed momentum projection for a single stock)
 
@@ -14,11 +14,12 @@ Two modes via `config.MODE`:
 # Install deps
 pip install -r requirements.txt
 
-# Train the macro forecaster (must run first)
-python finetune/train_macro_forecaster.py
+# Train (must run first; seconds, no GPU)
+python finetune/train_ridge.py
 
-# Train stock multi-task head (requires macro forecaster trained)
-python finetune/train_stock_heads.py
+# Refresh the DT1 gate's caches (daily)
+python build_corr_cache.py
+python build_forecast_cache.py
 
 # Run standalone visualizer (config.MODE = "standalone")
 python main.py
@@ -29,24 +30,28 @@ python -c "from main import get_signal; print(get_signal())"
 
 ## Required Order
 1. `pip install -r requirements.txt` (torch, yfinance, pandas, numpy, matplotlib, streamlit)
-2. `python finetune/train_macro_forecaster.py` — trains `outputs/models/macro_forecaster/best.pt`
+2. `python finetune/train_ridge.py` — writes `outputs/models/ridge_v4.json`
 3. `python main.py` — runs visualizer (or import in support mode)
 
 ## Architecture & Entry Points
 ```
 main.py                 # CLI entry (standalone) OR library re-export (support)
 support_api.py          # Library API: get_signal(), get_charts(), get_full_analysis()
-run_model.py            # Model loading + feature tensor building + inference
+forecaster.py           # THE model: features, fit, load, forecast, out_of_sample()
+model/ridge.py          # Ridge regression that falls back to the average
+build_forecast_cache.py # Out-of-sample signals + stock forecasts for the DT1 gate
+run_model.py            # LEGACY Transformer inference (nothing live uses it)
 fetch_data.py           # yfinance fetch for macro (7 symbols + VIX) + micro (1 symbol)
 project_micro.py        # Naive momentum projection nudged by macro signal
 visualize.py            # Matplotlib charts → outputs/charts/
-model/macro_forecaster.py  # Transformer encoder → scalar signal [-1, +1]
-model/stock_head.py     # Multi-task head: per-stock embedding + shared MLP
+model/macro_forecaster.py  # LEGACY. Transformer encoder → scalar signal [-1, +1]
+model/stock_head.py     # LEGACY. Multi-task head: per-stock embedding + shared MLP
 finetune/dataset_macro.py  # Training dataset: per-window per-symbol z-score norm
-finetune/train_macro_forecaster.py  # Training loop (time-split, early stopping)
-finetune/train_stock_heads.py       # StockHead training (frozen encoder, hybrid MSE+BCE loss)
+finetune/train_ridge.py # Trains the model in use
+finetune/train_macro_forecaster.py  # LEGACY. Training loop (time-split, early stopping)
+finetune/train_stock_heads.py       # LEGACY. StockHead training (frozen encoder, hybrid MSE+BCE loss)
 config.py               # Central config (MODE, symbols, paths, thresholds)
-backtest.py             # Trained V1 checkpoint on the untouched last block
+backtest.py             # The model in use, refitted quarterly on past data only
 walk_forward.py         # Retrains V3 per fold vs baselines: the honest score
 verify_correlations.py  # Correlation audit, no model needed
 corr_verify.py          # Statistics of links + gate_multiplier()
@@ -57,13 +62,21 @@ finetune/splits.py      # The one train/val/test split
 
 ## Critical Config (config.py)
 - `MODE = "standalone" | "support"` — controls CLI vs library behavior
-- `LOOKBACK = 120` — **must match training** (finetune/dataset_macro.py, train_macro_forecaster.py)
+- `LOOKBACK = 120` — chart window and days fetched live (the forecaster needs at least 61); legacy models: must match training
 - `PRED_LEN = 8` — prediction horizon (training target window)
-- `MODEL_PATH = "outputs/models/macro_forecaster/best.pt"` — trained checkpoint
-- `MACRO_SYMBOLS` — 8 anchors (7 below + XLE) for correlations, charts and V3. The V1 encoder uses only the first 7, `finetune/dataset_macro.py:MACRO_SYMBOLS` = SPY, IWM, TLT, IEF, HYG, GLD, UUP; UVXY removed (redundant with VIX), IEF/HYG added for yield curve + credit, UUP (DXY proxy ETF) for dollar
+- `RIDGE_PATH = "outputs/models/ridge_v4.json"` — trained model (`MODEL_PATH`, `STOCK_HEAD_PATH` are legacy)
+- `MACRO_WEIGHTS` — target of the macro signal
+- `MACRO_SYMBOLS` — 8 anchors (7 below + XLE) for the forecaster, correlations and charts. The V1 encoder uses only the first 7, `finetune/dataset_macro.py:MACRO_SYMBOLS` = SPY, IWM, TLT, IEF, HYG, GLD, UUP; UVXY removed (redundant with VIX), IEF/HYG added for yield curve + credit, UUP (DXY proxy ETF) for dollar
 - `MICRO_SYMBOLS` — 18 tickers for micro selection + training labels
 
-## Critical Training/Inference Parity
+## The model in use: rules
+- Training, live use and history share `macro_features()` / `stock_features()` in `forecaster.py`. Never copy them.
+- Features may use day t's close; targets start at the close of t+1. Cache entries dated d use data before d.
+- Always check `informed`. False means the forecast is a long-run average: never block, boost or open a trade because of
+  it, and never lower a threshold so that averages pass. On current data it is always False.
+- Tune model choices on simulated markets (`tests/synthetic.py`), not on real results.
+
+## LEGACY Transformer: training/inference parity
 `run_model.build_feature_tensor()` **must exactly replicate** `finetune/dataset_macro.py:MacroDataset.build_sample()`:
 - Per-symbol, per-window z-score normalization (mean/std per symbol per window)
 - Feature order: 7 symbols × 5 OHLCV = 35 features + VIX as 36th feature
@@ -73,7 +86,7 @@ finetune/splits.py      # The one train/val/test split
 
 Training uses time-split (not random) to avoid leakage from overlapping windows.
 
-## Model Architecture (model/macro_forecaster.py)
+## LEGACY model architecture (model/macro_forecaster.py)
 `MacroForecaster(n_features=36, lookback=120, pred_len=8, d_model=64, nhead=4, num_layers=3)`
 - Input projection → learned positional embedding → TransformerEncoder (batch_first)
 - Mean-pool over time → MLP head (Linear → GELU → Dropout → Linear) → Tanh → scalar [-1, +1]
@@ -83,9 +96,9 @@ Training uses time-split (not random) to avoid leakage from overlapping windows.
 main.py:run_cli()
   → fetch_data.fetch_macro_data()  → {7 symbols: OHLCV}, VIX series
   → fetch_data.fetch_micro_data()  → 1 symbol OHLCV
-  → run_model.build_feature_tensor() → [1, 120, 36] tensor
-  → run_model.load_model() → MacroForecaster
-  → run_model.predict_signal() → signal ∈ [-1, +1]
+  → forecaster.load_model() → RidgeForecaster
+  → model.signal() → signal ∈ [-1, +1]
+  → model.stock_forecast() → {1, 5, 8: return, informed, std, confidence} or None
   → project_micro.project_trajectory() → projected prices (momentum + signal*vol*scaling)
   → visualize.plot_macro_overview() → outputs/charts/macro_overview.png
   → visualize.plot_micro_projection() → outputs/charts/{symbol}_projection.png
@@ -99,23 +112,20 @@ macro_path, micro_path = get_charts("NVDA")  # generates & saves both charts
 analysis = get_full_analysis("NVDA")       # dict with signal, label, charts, vix, projections
 ```
 
-## Model Checkpoint
-- MacroForecaster: `config.MODEL_PATH` → `outputs/models/macro_forecaster/best.pt`
-- StockHead (default, hit-rate-optimized): `config.STOCK_HEAD_PATH` → `outputs/models/stock_heads/best_hit.pt`
-- StockHead (MSE-optimal): `outputs/models/stock_heads/best.pt`
-- Both StockHead checkpoints share the same architecture; tradeoff is MSE vs hit rate
-- Must exist before running visualizer (train first!)
-- `run_model.load_model()` exits cleanly with message if missing
+## Model file
+- `outputs/models/ridge_v4.json`, written by `finetune/train_ridge.py`; plain JSON, not committed
+- `forecaster.load_model()` exits with a message if it is missing, and raises if `MACRO_SYMBOLS` changed since training
 
 ## Key Files to Understand for Changes
 | Change | Files to Check |
 |--------|----------------|
-| Add/change macro symbols | `config.py`, `finetune/dataset_macro.py`, `run_model.py` |
-| Change lookback/pred_len | `config.py`, `finetune/train_macro_forecaster.py`, `run_model.py` |
-| Modify model architecture | `model/macro_forecaster.py`, `finetune/train_macro_forecaster.py` |
+| Add/change macro symbols | `config.py` (symbols + weights), then retrain and rebuild both caches |
+| Change features or horizons | `forecaster.py` |
+| Modify the model | `model/ridge.py` |
 | Change projection logic | `project_micro.py`, `config.py` (PROJECTION_SCALING_FACTOR) |
 | Change chart styling | `visualize.py`, `config.py` (thresholds, colors) |
-| Add micro symbols | `config.py` (MICRO_SYMBOLS) |
+| Add micro symbols | `config.py` (MICRO_SYMBOLS), then retrain |
+| Change the DT1 gate | `crius_fetch_hist.py`, `corr_verify.gate_multiplier` |
 
 ## Requirements
 ```
@@ -129,12 +139,10 @@ streamlit
 Python 3.10+ recommended. CUDA optional (auto-detected).
 
 ## Common Issues
-- **Model not found**: Run `python finetune/train_macro_forecaster.py` first
-- **Not enough overlapping history**: Increase `TRAIN_LOOKBACK_DAYS` in train script or reduce `LOOKBACK` in config (must match!)
+- **Model not found**: Run `python finetune/train_ridge.py` first
 - **yfinance rate limits**: `fetch_data._period_for()` requests 1.5× lookback days as buffer
 - **Headless environments**: Set `config.MODE = "support"` (sets matplotlib Agg backend)
-- **Feature mismatch**: build V1 tensors with `run_model.build_feature_tensor()` only, never by looping over `config.MACRO_SYMBOLS` (8 symbols = 41 features, model expects 36); changing symbols requires retraining
-- **New training after symbol change**: Changing `MACRO_SYMBOLS` changes `n_features` (7*5+1=36), which is baked into the model architecture. The old checkpoint will be incompatible — must retrain.
+- **Feature mismatch (legacy)**: build V1 tensors with `run_model.build_feature_tensor()` only, never by looping over `config.MACRO_SYMBOLS` (8 symbols = 41 features, model expects 36); changing symbols requires retraining
 
 ## Results: read before quoting any number
 See README "Results". No model here has a proven out-of-sample edge. Do not quote the old 55.6% / 56.8% /
@@ -153,7 +161,7 @@ Formal tests (run from repo root):
 ```bash
 python -m pytest tests
 ```
-Covers (`test_parity.py`; see also `test_corr_verify.py` for the statistics and `test_pipeline.py` for splits, gate and look-ahead):
+Covers (`test_parity.py`, legacy; see also `test_forecaster.py` for the model in use, `test_corr_verify.py` for the statistics and `test_pipeline.py` for splits, gate and look-ahead):
 - Feature tensor parity: `build_feature_tensor()` vs `MacroDataset.build_sample()` produce identical tensors for same input window
 - Tensor shape: output is `[1, lookback, 36]`
 - Feature order: columns match `MACRO_SYMBOLS` × OHLCV + VIX
@@ -161,7 +169,7 @@ Covers (`test_parity.py`; see also `test_corr_verify.py` for the statistics and 
 - n_features consistency: model matches `len(MACRO_SYMBOLS) * 5 + 1`
 
 Manual verification (after training):
-1. `python finetune/train_macro_forecaster.py` → creates checkpoint, prints val_loss
+1. `python finetune/train_ridge.py` → writes the model, says whether features are used
 2. `python main.py` → prompts for symbol, generates charts in `outputs/charts/`
 3. `python -c "from main import get_signal; print(get_signal())"` → prints signal ∈ [-1, 1]
 
@@ -172,7 +180,8 @@ Crius/
 ├── support_api.py             # Library API
 ├── config.py                  # Central config
 ├── fetch_data.py              # yfinance fetching
-├── run_model.py               # Model loading + inference
+├── forecaster.py              # The model in use
+├── run_model.py               # Legacy Transformer inference
 ├── project_micro.py           # Micro projection
 ├── visualize.py               # Chart generation
 ├── requirements.txt
@@ -191,7 +200,7 @@ Crius/
 Outputs created at runtime:
 ```
 outputs/
-├── models/macro_forecaster/best.pt   # Model checkpoint
+├── models/ridge_v4.json              # Trained model
 └── charts/
     ├── macro_overview.png
     └── {SYMBOL}_projection.png

@@ -9,7 +9,7 @@ trading scripts (config.MODE == "support").
 import config
 import corr_verify
 import fetch_data
-import run_model
+import forecaster
 import project_micro
 import visualize
 
@@ -27,9 +27,8 @@ def _run_pipeline(micro_symbol: str):
     macro_data, vix_series = fetch_data.fetch_macro_data(lookback_days=config.LOOKBACK)
     micro_df = fetch_data.fetch_micro_data(micro_symbol, lookback_days=config.LOOKBACK)
 
-    model = run_model.load_model()
-    tensor = run_model.build_feature_tensor(macro_data, vix_series, lookback=config.LOOKBACK)
-    signal = run_model.predict_signal(model, tensor)
+    model = forecaster.load_model()
+    signal = model.signal(macro_data, vix_series)
 
     correlations = project_micro.macro_correlations(micro_df, macro_data)
 
@@ -37,18 +36,8 @@ def _run_pipeline(micro_symbol: str):
     micro_ret = corr_verify.returns_frame({micro_symbol: micro_df}, vix_series.index)[micro_symbol]
     link = corr_verify.verify_link(micro_ret, macro_rets)
 
-    encoder, stock_head, sym_to_idx = run_model.load_stock_head()
-    pred_return = None
-    pred_dist = None
-    if encoder is not None and micro_symbol in sym_to_idx:
-        pred_return = run_model.predict_stock_return(
-            encoder, stock_head, tensor, sym_to_idx[micro_symbol])
-        # MC-dropout distribution for confidence-aware sizing (trading edge)
-        try:
-            pred_dist = run_model.predict_stock_return_distribution(
-                encoder, stock_head, tensor, sym_to_idx[micro_symbol], n_samples=20)
-        except Exception:
-            pred_dist = None
+    forecast = model.stock_forecast(micro_symbol, macro_data, vix_series, micro_df)
+    pred_return = forecast[config.PRED_LEN] if forecast else None
 
     projected = project_micro.project_trajectory(
         micro_df, signal=signal, pred_len=config.PRED_LEN,
@@ -68,18 +57,18 @@ def _run_pipeline(micro_symbol: str):
         'macro_correlations': correlations,
         'corr_link': link.to_dict(),
         'pred_return': pred_return,
-        'pred_dist': pred_dist,  # {'mean','std','confidence','samples'} or None
-        'pred_std': pred_dist['std'] if pred_dist else None,
-        'pred_confidence': pred_dist['confidence'] if pred_dist else None,
+        'pred_informed': bool(forecast and forecast['informed'][config.PRED_LEN]),
+        'pred_dist': {'mean': pred_return, 'std': forecast['std'],
+                      'confidence': forecast['confidence']} if forecast else None,
+        'pred_std': forecast['std'] if forecast else None,
+        'pred_confidence': forecast['confidence'] if forecast else None,
     }
 
 
 def get_signal() -> float:
     """Fetch latest macro data, run model, return signal scalar in [-1, +1]."""
     macro_data, vix_series = fetch_data.fetch_macro_data(lookback_days=config.LOOKBACK)
-    model = run_model.load_model()
-    tensor = run_model.build_feature_tensor(macro_data, vix_series, lookback=config.LOOKBACK)
-    return run_model.predict_signal(model, tensor)
+    return forecaster.load_model().signal(macro_data, vix_series)
 
 
 def get_charts(micro_symbol: str) -> tuple:
@@ -102,10 +91,11 @@ def get_full_analysis(micro_symbol: str) -> dict:
             'projected_prices': list, # pred_len future price estimates
             'macro_correlations': dict,# {symbol: pearson_r}, full fetched history
             'corr_link': dict,        # 60d verdict: anchor, corr, p_value, admitted, corrs
-            'pred_return': float,     # ML-predicted PRED_LEN return or None
-            'pred_dist': dict|None,   # {'mean','std','confidence','samples'}
-            'pred_std': float|None,   # uncertainty (MC dropout std)
-            'pred_confidence': float|None, # ∈[0,1] agreement on sign
+            'pred_return': float,     # forecast PRED_LEN return, None if not trained on
+            'pred_informed': bool,    # False = just the stock's long-run average
+            'pred_dist': dict|None,   # {'mean','std','confidence'}
+            'pred_std': float|None,   # spread across 50 refitted models
+            'pred_confidence': float|None, # share agreeing on the sign, None if not informed
         }
     """
     return _run_pipeline(micro_symbol)

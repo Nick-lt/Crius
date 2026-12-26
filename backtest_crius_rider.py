@@ -9,7 +9,6 @@ Usage:
     python backtest_crius_rider.py
 
 Requirements:
-    - Crius MacroForecaster trained (outputs/models/macro_forecaster/best.pt)
     - yfinance data access
 """
 
@@ -27,7 +26,6 @@ import math
 import time
 import numpy as np
 import pandas as pd
-import torch
 
 os.environ["CRIUS_REPO_PATH"] = str(CRIUS_DIR)
 
@@ -36,7 +34,7 @@ import config
 config.MODE = "support"
 
 import fetch_data
-import run_model
+from forecaster import out_of_sample
 from finetune.splits import time_split
 
 
@@ -179,17 +177,11 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
     Walk-forward simulation:
       1. Fetch all data (macro + micro) at once.
       2. For each available trading day (test period):
-         a. Compute Crius signal from latest 120-day macro window
+         a. Take the Crius signal known the day before, from a model fitted on earlier data
          b. Compute EMA trend for each symbol
          c. Trade: buy when trend strong + Crius allows, manage trailing stops
       3. Report PnL, Sharpe, max drawdown.
     """
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    
-    # 1. Load Crius model
-    print(f"Loading Crius MacroForecaster ({device})...")
-    model = run_model.load_model(device=device)
-
     # 2. Fetch all macro data (large lookback for walk-forward)
     print("Fetching macro data...")
     macro_data, vix_series = fetch_data.fetch_macro_data(lookback_days=1400)
@@ -216,10 +208,13 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
     print(f"Common date range: {common_idx[0].date()} to {common_idx[-1].date()}")
     print(f"Total trading days: {len(common_idx)}")
 
-    # Only the test block: on earlier dates the encoder has seen the answers.
+    # The most recent block; sweep_params.py tunes on the one before it.
     _, _, test = time_split(len(common_idx) - config.LOOKBACK, gap=config.PRED_LEN)
     test_windows = [config.LOOKBACK + i for i in test][::STRIDE]
     print(f"Backtest windows: {len(test_windows)}")
+
+    signals = out_of_sample(macro_data, vix_series, micro_data,
+                            start=common_idx[test_windows[0] - 5])[0].shift(1)
 
     # 5. Walk forward
     portfolio = []  # list of Position
@@ -257,24 +252,7 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
         current_date = common_idx[window_end]
         dates.append(current_date)
 
-        # ── Crius signal from the LOOKBACK window before this date ──
-        lookback_start = max(0, window_end - config.LOOKBACK)
-        window_idx = common_idx[lookback_start:window_end]
-
-        if len(window_idx) < config.LOOKBACK:
-            if verbose:
-                print(f"  Skip {current_date.date()}: insufficient window")
-            equity_curve.append(equity_curve[-1])
-            crius_signals.append(0.0)
-            continue
-
-        # Shared builder: an inline copy here used config's 8 symbols (41 features)
-        # against a 36-feature model, and a bare except turned every signal into 0.
-        tensor = run_model.build_feature_tensor(
-            {s: macro_data[s].loc[window_idx] for s in run_model.MACRO_SYMBOLS},
-            vix_series.loc[window_idx], lookback=config.LOOKBACK)
-        signal = float(np.clip(run_model.predict_signal(model, tensor), -1.0, 1.0))
-
+        signal = float(signals.loc[current_date])
         crius_signals.append(signal)
 
         ch_label = crius_label(signal)

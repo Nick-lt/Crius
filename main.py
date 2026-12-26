@@ -55,7 +55,7 @@ def _step(label: str, fn, *args, **kwargs):
 
 def run_cli():
     import fetch_data
-    import run_model
+    import forecaster
     import project_micro
     import visualize
 
@@ -81,9 +81,8 @@ def run_cli():
         fetch_data.fetch_micro_data, symbol, lookback_days=config.LOOKBACK
     )
 
-    model = run_model.load_model()
-    tensor = run_model.build_feature_tensor(macro_data, vix_series, lookback=config.LOOKBACK)
-    signal = run_model.predict_signal(model, tensor)
+    model = forecaster.load_model()
+    signal = model.signal(macro_data, vix_series)
     print(f"[3/4] Running model inference...    ok  Signal: {signal:+.2f}")
 
     correlations = project_micro.macro_correlations(micro_df, macro_data)
@@ -92,15 +91,15 @@ def run_cli():
     for sym, r in top:
         print(f"         {sym}: r={r:+.3f}")
 
-    # Try ML-based stock projection (falls back to momentum + signal)
-    encoder, stock_head, sym_to_idx = run_model.load_stock_head()
-    pred_return = None
-    if encoder is not None and symbol in sym_to_idx:
-        pred_return = run_model.predict_stock_return(
-            encoder, stock_head, tensor, sym_to_idx[symbol])
-        print(f"[3c/4] ML stock projection for {symbol}...  ok  Pred: {pred_return:+.4f}")
-    elif encoder is not None:
-        print(f"[3c/4] {symbol} not in trained heads, using momentum fallback")
+    # Stocks outside the training list fall back to momentum + signal
+    forecast = model.stock_forecast(symbol, macro_data, vix_series, micro_df)
+    pred_return = forecast[config.PRED_LEN] if forecast else None
+    if forecast is None:
+        print(f"[3c/4] {symbol} not in the trained model, using momentum fallback")
+    elif forecast['informed'][config.PRED_LEN]:
+        print(f"[3c/4] Forecast for {symbol}: {pred_return:+.2%} over {config.PRED_LEN} days")
+    else:
+        print(f"[3c/4] No usable signal for {symbol}; showing its long-run average, {pred_return:+.2%}")
 
     projected = project_micro.project_trajectory(
         micro_df, signal=signal, pred_len=config.PRED_LEN, pred_return=pred_return)

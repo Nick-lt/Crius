@@ -13,13 +13,12 @@ import math
 import time
 import numpy as np
 import pandas as pd
-import torch
 
 import config as crius_config
 crius_config.MODE = "support"
 
 import fetch_data
-import run_model
+from forecaster import out_of_sample
 from finetune.splits import time_split
 
 
@@ -101,7 +100,7 @@ def compute_trend(hist, min_strength=5):
     }
 
 
-def run_test(config, macro_data, vix_series, micro_data, common_idx, model):
+def run_test(config, macro_data, vix_series, micro_data, common_idx, signals):
     use_crius          = config.get("use_crius", True)
     crius_bull         = config.get("crius_bull", 0.20)
     crius_bear         = config.get("crius_bear", -0.20)
@@ -146,17 +145,7 @@ def run_test(config, macro_data, vix_series, micro_data, common_idx, model):
         current_date = common_idx[window_end]
         dates.append(current_date)
 
-        lookback_start = max(0, window_end - crius_config.LOOKBACK)
-        window_idx = common_idx[lookback_start:window_end]
-
-        if len(window_idx) < crius_config.LOOKBACK:
-            equity_curve.append(equity_curve[-1])
-            continue
-
-        tensor = run_model.build_feature_tensor(
-            {s: macro_data[s].loc[window_idx] for s in run_model.MACRO_SYMBOLS},
-            vix_series.loc[window_idx], lookback=crius_config.LOOKBACK)
-        signal = float(np.clip(run_model.predict_signal(model, tensor), -1.0, 1.0))
+        signal = float(signals.loc[current_date])
 
         if use_crius:
             if signal > crius_bull:
@@ -420,11 +409,6 @@ def main():
     print("  PARAMETER SWEEP: 11 configs, EMA trend + Crius risk")
     print("=" * 70)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print("Device:", device)
-
-    model = run_model.load_model(device=device)
-
     print("Fetching macro data...")
     macro_data, vix_series = fetch_data.fetch_macro_data(lookback_days=1400)
 
@@ -445,6 +429,10 @@ def main():
     for sym in micro_data:
         common_idx = common_idx.intersection(micro_data[sym].index)
     common_idx = common_idx.sort_values()
+    print("Fitting the macro signal on past data only...")
+    first_val = time_split(len(common_idx) - crius_config.LOOKBACK, gap=crius_config.PRED_LEN)[1][0]
+    signals = out_of_sample(macro_data, vix_series, micro_data,
+                            start=common_idx[crius_config.LOOKBACK + first_val - 5])[0].shift(1)
     print("Date range:", common_idx[0].date(), "to", common_idx[-1].date())
 
     results = []
@@ -469,7 +457,7 @@ def main():
                 + (f" [{','.join(extras)}]" if extras else ""))
 
         t0 = time.time()
-        result = run_test(cfg, macro_data, vix_series, micro_data, common_idx, model)
+        result = run_test(cfg, macro_data, vix_series, micro_data, common_idx, signals)
         elapsed = time.time() - t0
 
         result["name"] = tag
