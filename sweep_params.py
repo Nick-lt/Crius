@@ -13,16 +13,18 @@ import math
 import time
 import numpy as np
 import pandas as pd
-import torch
 
 import config as crius_config
 crius_config.MODE = "support"
 
 import fetch_data
-import run_model
+from forecaster import out_of_sample
+from finetune.splits import time_split
 
 
 CAPITAL = 100_000.0
+STRIDE = 3                       # simulate every 3rd trading day
+PERIODS_PER_YEAR = 252 / STRIDE
 EMA_FAST = 20
 EMA_SLOW = 50
 ATR_PERIOD = 14
@@ -98,7 +100,7 @@ def compute_trend(hist, min_strength=5):
     }
 
 
-def run_test(config, macro_data, vix_series, micro_data, common_idx, model):
+def run_test(config, macro_data, vix_series, micro_data, common_idx, signals):
     use_crius          = config.get("use_crius", True)
     crius_bull         = config.get("crius_bull", 0.20)
     crius_bear         = config.get("crius_bear", -0.20)
@@ -117,7 +119,9 @@ def run_test(config, macro_data, vix_series, micro_data, common_idx, model):
     use_adaptive_sl    = config.get("use_adaptive_sl", False)
     use_sector_filter  = config.get("use_sector_filter", False)
 
-    test_windows = list(range(crius_config.LOOKBACK, len(common_idx)))[::3]
+    # Pick parameters on the validation block; the test block stays for the final check.
+    _, val, _ = time_split(len(common_idx) - crius_config.LOOKBACK, gap=crius_config.PRED_LEN)
+    test_windows = [crius_config.LOOKBACK + i for i in val][::STRIDE]
 
     portfolio = []
     cash = CAPITAL
@@ -141,26 +145,7 @@ def run_test(config, macro_data, vix_series, micro_data, common_idx, model):
         current_date = common_idx[window_end]
         dates.append(current_date)
 
-        lookback_start = max(0, window_end - crius_config.LOOKBACK)
-        window_idx = common_idx[lookback_start:window_end]
-
-        if len(window_idx) < crius_config.LOOKBACK // 2:
-            equity_curve.append(equity_curve[-1])
-            continue
-
-        try:
-            parts = []
-            for sym in crius_config.MACRO_SYMBOLS:
-                ds = macro_data[sym].loc[window_idx][["open","high","low","close","volume"]]
-                parts.append(((ds - ds.mean()) / (ds.std() + 1e-8)).values)
-            x = np.concatenate(parts, axis=1)
-            vw = vix_series.loc[window_idx].values.reshape(-1,1)
-            vn = (vw - vw.mean()) / (vw.std() + 1e-8)
-            x = np.concatenate([x, vn], axis=1)
-            tensor = torch.tensor(x, dtype=torch.float32).unsqueeze(0).to('cuda' if torch.cuda.is_available() else 'cpu')
-            signal = float(np.clip(run_model.predict_signal(model, tensor), -1.0, 1.0))
-        except:
-            signal = 0.0
+        signal = float(signals.loc[current_date])
 
         if use_crius:
             if signal > crius_bull:
@@ -271,10 +256,11 @@ def run_test(config, macro_data, vix_series, micro_data, common_idx, model):
                 candidates_filtered = []
                 for sym, t in candidates:
                     if sym in port_syms: continue
-                    h_sym = micro_data[sym].loc[:current_date]["close"]
+                    # returns, not price levels: two trending prices always "correlate"
+                    h_sym = micro_data[sym].loc[:current_date]["close"].pct_change().tail(60)
                     max_corr = 0
                     for ps in port_syms:
-                        h_ps = micro_data[ps].loc[:current_date]["close"]
+                        h_ps = micro_data[ps].loc[:current_date]["close"].pct_change().tail(60)
                         aligned = pd.concat([h_sym, h_ps], axis=1, join='inner').dropna()
                         if len(aligned) > 20:
                             r = abs(aligned.iloc[:,0].corr(aligned.iloc[:,1]))
@@ -314,8 +300,8 @@ def run_test(config, macro_data, vix_series, micro_data, common_idx, model):
     eq = pd.Series(equity_curve, index=[dates[0]] + dates)
     rets = eq.pct_change().dropna()
     tr = (eq.iloc[-1] / eq.iloc[0] - 1) * 100
-    ar = ((eq.iloc[-1] / eq.iloc[0]) ** (252 / max(1,len(rets))) - 1) * 100
-    sharpe = np.mean(rets) / (np.std(rets) + 1e-8) * np.sqrt(252)
+    ar = ((eq.iloc[-1] / eq.iloc[0]) ** (PERIODS_PER_YEAR / max(1,len(rets))) - 1) * 100
+    sharpe = np.mean(rets) / (np.std(rets) + 1e-8) * np.sqrt(PERIODS_PER_YEAR)
     dd = ((eq - eq.cummax()) / eq.cummax() * 100).min()
 
     wins = [t for t in trades_log if t["action"]=="SELL" and t["pnl_pct"] > 0]
@@ -423,11 +409,6 @@ def main():
     print("  PARAMETER SWEEP: 11 configs, EMA trend + Crius risk")
     print("=" * 70)
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    print("Device:", device)
-
-    model = run_model.load_model(device=device)
-
     print("Fetching macro data...")
     macro_data, vix_series = fetch_data.fetch_macro_data(lookback_days=1400)
 
@@ -448,6 +429,10 @@ def main():
     for sym in micro_data:
         common_idx = common_idx.intersection(micro_data[sym].index)
     common_idx = common_idx.sort_values()
+    print("Fitting the macro signal on past data only...")
+    first_val = time_split(len(common_idx) - crius_config.LOOKBACK, gap=crius_config.PRED_LEN)[1][0]
+    signals = out_of_sample(macro_data, vix_series, micro_data,
+                            start=common_idx[crius_config.LOOKBACK + first_val - 5])[0].shift(1)
     print("Date range:", common_idx[0].date(), "to", common_idx[-1].date())
 
     results = []
@@ -472,7 +457,7 @@ def main():
                 + (f" [{','.join(extras)}]" if extras else ""))
 
         t0 = time.time()
-        result = run_test(cfg, macro_data, vix_series, micro_data, common_idx, model)
+        result = run_test(cfg, macro_data, vix_series, micro_data, common_idx, signals)
         elapsed = time.time() - t0
 
         result["name"] = tag

@@ -1,15 +1,19 @@
 """Dataset V3 — 50 macro feats + 8 rolling corr feats = 58, balanced (60d window, nie za losowo)."""
 import torch, numpy as np, pandas as pd
+import config
 from torch.utils.data import Dataset
+from finetune.item_cache import cached_item
 
 MACRO_SYMBOLS = ['SPY','IWM','TLT','IEF','HYG','GLD','UUP','XLE']
-WEIGHTS = {'SPY':0.30,'IWM':0.15,'TLT':-0.10,'IEF':-0.05,'HYG':0.15,'GLD':0.10,'UUP':-0.10,'XLE':0.08}
+WEIGHTS = config.MACRO_WEIGHTS
 N_FEATURES_V3 = 58  # 8*6=48 OHLCV+ret (42+6? actually 8*6=48) +2 VIX +8 corr =58
 # 8 symbols *6 =48, + VIX 2 =50, +8 corr =58
 
 _GLOBAL_CORR_CACHE = {}
 def _get_global_corr(macro_data, common_idx, corr_window=60):
-    key = (len(common_idx), corr_window, tuple(MACRO_SYMBOLS))
+    # length alone is not enough: the same-length window one day later would hit stale data
+    key = (common_idx[0], common_idx[-1], len(common_idx), corr_window,
+           tuple(float(macro_data[s]['close'].loc[common_idx].sum()) for s in MACRO_SYMBOLS))
     if key in _GLOBAL_CORR_CACHE:
         return _GLOBAL_CORR_CACHE[key]
     # raw daily returns aligned to common_idx
@@ -83,6 +87,7 @@ class MacroDatasetV3(Dataset):
         for s in MACRO_SYMBOLS: common=common.intersection(data_dict[s].index)
         self.common_idx=common.sort_values()
     def __len__(self): return len(self.common_idx)-self.lookback-self.pred_len-1
+    @cached_item
     def __getitem__(self, idx):
         t_idx=idx; end_t=self.common_idx[t_idx+self.lookback]; fut=self.common_idx[t_idx+self.lookback+self.pred_len]
         x=_build_macro_window_v3(self.data, self.vix, self.common_idx, t_idx, self.lookback)

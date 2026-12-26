@@ -1,0 +1,23 @@
+Walk-forward, 5 folds, 2021-11-05 to 2026-12-14, 1281 days x 18 stocks, 95% CI by date blocks
+
+always_up              hit  52.8% [48.9,56.6]  up 52.8%  edge  +0.0pp [ +0.0, +0.0]  skill  +0.0pp [ +0.0, +0.0] no proof  IC   n/a                   Sharpe +0.60 (long +0.60)  n=23058 n_eff~692
+momentum               hit  49.9% [47.8,52.0]  up 52.8%  edge  -2.9pp [ -6.7, +1.0]  skill  -0.3pp [ -2.3, +1.7] no proof  IC +0.008 [-0.030,+0.046]  Sharpe +0.04 (long +0.60)  n=23058 n_eff~2395
+thesis                 hit  50.2% [48.1,52.2]  up 52.8%  edge  -2.6pp [ -6.5, +1.3]  skill  -0.1pp [ -2.1, +1.9] no proof  IC +0.007 [-0.022,+0.037]  Sharpe +0.08 (long +0.60)  n=23058 n_eff~2438
+ridge_macro            hit  52.5% [48.7,56.4]  up 52.8%  edge  -0.3pp [ -1.0, +0.5]  skill  +0.2pp [ -0.8, +1.1] no proof  IC +0.031 [-0.015,+0.076]  Sharpe +0.43 (long +0.60)  n=23058 n_eff~704
+ridge_micro            hit  52.9% [49.1,56.6]  up 52.8%  edge  +0.1pp [ -0.6, +0.8]  skill  +0.5pp [ -0.4, +1.3] no proof  IC +0.036 [-0.010,+0.082]  Sharpe +0.51 (long +0.60)  n=23058 n_eff~725
+ridge_link             hit  52.9% [49.1,56.6]  up 52.8%  edge  +0.1pp [ -0.6, +0.8]  skill  +0.5pp [ -0.4, +1.3] no proof  IC +0.036 [-0.010,+0.081]  Sharpe +0.51 (long +0.60)  n=23058 n_eff~726
+v3                     hit  51.2% [47.1,55.3]  up 52.8%  edge  -1.6pp [ -6.6, +3.4]  skill  +0.4pp [ -3.5, +4.4] no proof  IC +0.036 [-0.012,+0.083]  Sharpe +0.50 (long +0.60)  n=23058 n_eff~606
+
+MSE relative to predicting zero (below 1 = better):
+  ridge_macro 1.0096  ridge_micro 1.0084  ridge_link 1.0085  v3 1.0300
+
+Entry gates:
+  rule                                picked  excess 8d return, 95% CI
+  corr gate only (old)                 93.9%  +0.02% [-0.05,+0.09]
+  corr gate only (verified)            87.1%  +0.03% [-0.08,+0.14]
+  ridge_link: pred>thr, no gate        19.9%  +0.37% [-0.24,+0.98]
+  ridge_link: V3 rule corr*pred>0      19.6%  +0.38% [-0.23,+0.99]
+  ridge_link: fixed gate               19.5%  +0.32% [-0.29,+0.93]
+  v3: pred>thr, no gate                28.0%  -0.04% [-0.28,+0.19]
+  v3: V3 rule corr*pred>0              26.4%  +0.12% [-0.19,+0.44]
+  v3: fixed gate                       24.6%  +0.01% [-0.36,+0.37]

@@ -9,7 +9,6 @@ Usage:
     python backtest_crius_rider.py
 
 Requirements:
-    - Crius MacroForecaster trained (outputs/models/macro_forecaster/best.pt)
     - yfinance data access
 """
 
@@ -27,7 +26,6 @@ import math
 import time
 import numpy as np
 import pandas as pd
-import torch
 
 os.environ["CRIUS_REPO_PATH"] = str(CRIUS_DIR)
 
@@ -36,7 +34,8 @@ import config
 config.MODE = "support"
 
 import fetch_data
-import run_model
+from forecaster import out_of_sample
+from finetune.splits import time_split
 
 
 # ─── Crius Risk Config (mirroring riderkronos_v4.py) ────────────────────
@@ -56,6 +55,8 @@ MIN_TREND_STRENGTH = 5
 MAX_POSITIONS = 5
 MAX_SINGLE_POSITION_PCT = 0.30
 CAPITAL = 100_000.0  # starting capital
+STRIDE = 3           # simulate every 3rd trading day
+PERIODS_PER_YEAR = 252 / STRIDE
 TRAILING_ACTIVATION = 0.005
 TRAILING_ATR_MULT = 0.8
 TRAILING_ATR_MAX_PCT = 0.012
@@ -176,17 +177,11 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
     Walk-forward simulation:
       1. Fetch all data (macro + micro) at once.
       2. For each available trading day (test period):
-         a. Compute Crius signal from latest 120-day macro window
+         a. Take the Crius signal known the day before, from a model fitted on earlier data
          b. Compute EMA trend for each symbol
          c. Trade: buy when trend strong + Crius allows, manage trailing stops
       3. Report PnL, Sharpe, max drawdown.
     """
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    
-    # 1. Load Crius model
-    print(f"Loading Crius MacroForecaster ({device})...")
-    model = run_model.load_model(device=device)
-
     # 2. Fetch all macro data (large lookback for walk-forward)
     print("Fetching macro data...")
     macro_data, vix_series = fetch_data.fetch_macro_data(lookback_days=1400)
@@ -213,14 +208,14 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
     print(f"Common date range: {common_idx[0].date()} to {common_idx[-1].date()}")
     print(f"Total trading days: {len(common_idx)}")
 
-    # Use last 60% for backtest (skip initial training-like period)
-    test_start = len(common_idx) // 2
-    test_idx_range = range(config.LOOKBACK, len(common_idx))
-    # Only walk 1/3 of available test windows for speed
-    test_windows = list(test_idx_range)[::3]  # stride=3 reduces runtime
+    # The most recent block; sweep_params.py tunes on the one before it.
+    _, _, test = time_split(len(common_idx) - config.LOOKBACK, gap=config.PRED_LEN)
+    test_windows = [config.LOOKBACK + i for i in test][::STRIDE]
     print(f"Backtest windows: {len(test_windows)}")
 
-    # 5. Walk forward
+    signals = out_of_sample(macro_data, vix_series, micro_data,
+                            start=common_idx[test_windows[0] - 5])[0].shift(1)
+
     # 5. Walk forward
     portfolio = []  # list of Position
     cash = CAPITAL  # start fully in cash
@@ -257,38 +252,7 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
         current_date = common_idx[window_end]
         dates.append(current_date)
 
-        # ── Crius signal from the LOOKBACK window before this date ──
-        lookback_start = max(0, window_end - config.LOOKBACK)
-        window_idx = common_idx[lookback_start:window_end]
-
-        if len(window_idx) < config.LOOKBACK // 2:
-            if verbose:
-                print(f"  Skip {current_date.date()}: insufficient window")
-            equity_curve.append(equity_curve[-1])
-            crius_signals.append(0.0)
-            continue
-
-        try:
-            # Build feature tensor
-            parts = []
-            for sym in config.MACRO_SYMBOLS:
-                df_slice = macro_data[sym].loc[window_idx][["open", "high", "low", "close", "volume"]]
-                normed = (df_slice - df_slice.mean()) / (df_slice.std() + 1e-8)
-                parts.append(normed.values)
-
-            x = np.concatenate(parts, axis=1)
-            vix_window = vix_series.loc[window_idx].values.reshape(-1, 1)
-            vix_norm = (vix_window - vix_window.mean()) / (vix_window.std() + 1e-8)
-            x = np.concatenate([x, vix_norm], axis=1)
-
-            tensor = torch.tensor(x, dtype=torch.float32).unsqueeze(0).to(device)
-            signal = run_model.predict_signal(model, tensor)
-            signal = float(np.clip(signal, -1.0, 1.0))
-        except Exception as e:
-            if verbose:
-                print(f"  Crius error at {current_date.date()}: {e}")
-            signal = 0.0
-
+        signal = float(signals.loc[current_date])
         crius_signals.append(signal)
 
         ch_label = crius_label(signal)
@@ -428,9 +392,9 @@ def run_backtest(use_crius: bool = True, verbose: bool = False):
     returns = equity_series.pct_change().dropna()
 
     total_return = (equity_series.iloc[-1] / equity_series.iloc[0] - 1) * 100
-    annual_return = ((equity_series.iloc[-1] / equity_series.iloc[0]) ** (252 / len(returns)) - 1) * 100 if len(returns) > 0 else 0
+    annual_return = ((equity_series.iloc[-1] / equity_series.iloc[0]) ** (PERIODS_PER_YEAR / len(returns)) - 1) * 100 if len(returns) > 0 else 0
 
-    sharpe = np.mean(returns) / (np.std(returns) + 1e-8) * np.sqrt(252)
+    sharpe = np.mean(returns) / (np.std(returns) + 1e-8) * np.sqrt(PERIODS_PER_YEAR)
 
     cummax = equity_series.cummax()
     drawdown = (equity_series - cummax) / cummax * 100

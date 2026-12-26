@@ -1,13 +1,15 @@
 # Crius — Macro/Micro Market Forecaster
 
-Live market visualization tool combining a PyTorch Transformer encoder macro model with per-stock ML heads for directional projections over an 8-day horizon. **V3 (2026-09-07): 58-feat (50 macro + 8×corr), dynamic correlation gate, Linear-grade UI.**
+Live market visualization tool with a verified correlation gate and a small regression model for 8-day projections. **V4: the Transformer is replaced by a ridge regression that says when it has no usable signal** (on current data: always, see [Results](#results-real-data-2017-12-to-2026-12)).
 
 ## Overview
 
-Crius fetches live market data via yfinance and runs two models:
+Crius fetches live market data via yfinance and runs one model file with two parts:
 
-1. **MacroForecasterAux** — Transformer encoder producing a macro regime signal [-1, +1] from **8 macro ETF** OHLCV series + VIX, plus 8× 60d rolling correlation vs SPY (58 features total)
-2. **StockHeadGraph** — Cross-attention per-stock head (embedding + shared trunk + 18×18 attention) predicting raw 8-day forward return for 18 stocks
+1. **Macro signal** [-1, +1] — expected 8-day move of 8 weighted macro ETFs
+2. **Stock forecasts** — expected 1, 5 and 8-day return for 18 stocks
+
+Everything uses it: `main.py`, the library API, the Streamlit app, `crius_risk.py` and the DT1 gate.
 
 The output is two charts:
 - **Macro Overview** — z-score normalized close prices of all 8 macro ETFs + VIX · Linear dark
@@ -19,61 +21,79 @@ The output is two charts:
 
 - **8th anchor XLE (Energy)** — large energy basket, not a narrative: verified by math via `max|corr|` gate.
 - **58 features**: 50 macro (8×6 OHLCV+ret + VIX 2) + 8× `rolling 60d corr vs SPY ×0.7` (soft, not rigid) — see `finetune/dataset_macro_v3.py`.
-- **Dynamic correlation gate** (core thesis oil→transport): per `(micro, date)` 60d rolling `max|corr|` vs 8 anchors from `corr_cache_v3.pkl` (11 916 entries). If `<0.25` → veto (reject for that index). Else `score = best_corr × pred_8d` → `score>0` scales `base×(0.7+0.3|corr|)`, `score≤0` vetoes. Not fixed correlations.
-- **XYZ → IYT** (Transport) + `SECTOR_MAP`. Small symbols admitted only if `max|corr| ≥0.25` vs any anchor (GME 0.09, AMC 0.22 REJECT; IYT 0.61, NVDA 0.60 OK).
+- **Dynamic correlation gate**: per `(micro, date)`, 60d rolling vs 8 anchors. See [Correlation Gate](#correlation-gate).
+- **XYZ → IYT** (Transport) + `SECTOR_MAP`. 
 - **Linear-grade UI** (`visualize.py` + `app.py`): #08090a canvas, brand indigo #5e6ad2, pill badges, top-corr annotation, `max |r| ADMITTED/REJECTED` + `score=corr×pred`.
 - **DT1 hybrid**: `DT1_CORR_THR=0.25` (env, default). `DT1_CRIUS_VETO=0` OFF by default (fail-open).
-- **Backtest V3** (2024-01→2026-08, 11 916 pairs, 8D, honest time-major): overall 56.8% (V2 55.8%), thr 0.012 → 59.2% (V2 57.0%), IYT 52.7%→55.9%, CRM 45.6%→62.8%.
+- **Backtest**: the original V3 figures were partly in-sample. See [Results](#results-real-data-2017-12-to-2026-12).
 
-## Model Architecture
+## Model
 
 ```
-MacroForecasterAux (164k params, V3)
-  Linear(58→64) + Positional Embedding
-  → 3-layer TransformerEncoder (batch_first, d_model=64, nhead=4)
-  → LayerNorm + mean-pool over time
-  → head → Tanh → scalar [-1, +1]
-  → aux_head → 2 logits (SPY dir, IWM dir) — BCE 0.3/0.2 during training
-
-StockHeadGraph (30k params, encoder frozen, time-major split)
-  Per-stock Embedding(18→16) + Embedding Dropout
-  → concat([encoder_repr(64), stock_embed(16)]) → [80]
-  → MultiheadAttention(80, nhead=4) + LayerNorm
-  → Trunk Linear(80→32)→GELU→Linear(32→32)
-  → 3 heads → [r1, r5, r8] raw returns
-
-Legacy (V2/V1):
-  StockHead (1.5k) / StockHeadMulti (4k) — no cross-attention, 36/44 feat
+features   8 anchors x moves over 5/20/60 days, in units of their own volatility
+           + VIX level and 5-day change
+           + the stock's own moves over 5/20/60 days and its volatility change
+model      one ridge regression per target, shared by all 18 stocks, own average per stock
+strength   chosen by 5-block cross-validation; features must clearly pay for themselves,
+           otherwise the forecast is just the stock's long-run average (`informed = False`)
+spread     50 refits on resampled blocks of days
 ```
 
-## Backtest Results (Held-Out Test Set)
+Training takes seconds and needs no GPU. `forecaster.py` is the only entry point.
 
-V3 (2024-01→2026-08, 8D, honest time-major, 11 916 pairs, encoder frozen):
+**Why not the Transformer?** It has 164,000 parameters for about 280 independent 8-day periods. Its errors on the
+untouched test block were 3-12% larger than those of a constant. On three simulated markets with a strong, known
+trend its error was 0.97, 1.55 and 1.04 times that of a constant; a plain ridge got 0.63, 1.03 and 0.54.
+The Transformer code (`run_model.py`, `model/macro_forecaster*.py`, `finetune/train_macro_*`, ...) is kept
+only so `walk_forward.py` can reproduce the comparison.
 
-| Metric | V2 (44 feat) | **V3 (58 feat, 60d corr)** |
-|--------|:---:|:---:|
-| Overall hit | 55.8% | **56.8%** |
-| Hit thr 0.012 | 57.0% | **59.2%** |
-| Hit thr 0.030 | 61.5% | 61.4% |
-| IYT | 52.7% | **55.9%** |
-| CRM | 45.6%* | **62.8%** |
+## Results (real data, 2017-12 to 2026-12)
 
-*CRM previously REJECT at admission corr 0.09, fixed via corr feat.
+**Short version: same-day correlations with the macro anchors are real and stable. None of the
+models here has shown that they predict the next 8 days.**
 
-Legacy (Apr 2025 – Jul 2026, SPY +37%, 18 stocks, 5,727 samples):
+Walk-forward, every model retrained on the past only, scored on 2021-11 to 2026-12
+(1,281 days x 18 stocks). 95% intervals resample blocks of dates.
 
-| Metric | StockHead ML | Momentum | Naive (always ↑) |
-|--------|:-----------:|:--------:|:----------------:|
-| MSE | 0.00682 | 0.00783 | — |
-| MAE | 0.0618 | 0.0632 | — |
-| Hit Rate | **55.6%** | 49.7% | 53.8% |
-| Hit 95% CI | 54.3–56.9% | 48.4–51.0% | — |
-| Cum. PnL | **+71.2** | +1.5 | — |
-| Annual Sharpe | **+0.92** | +0.02 | — |
+| Model | Hit rate | Skill, pp (95% CI) | Annual Sharpe |
+|---|:-:|:-:|:-:|
+| Always up | 52.8% | 0 | 0.60 |
+| Momentum, 20 days | 49.9% | -0.3 (-2.3 to +1.7) | 0.04 |
+| Thesis: stock follows its anchors, no training | 50.2% | -0.1 (-2.1 to +1.9) | 0.08 |
+| Ridge, macro + stock + correlation features | 52.9% | +0.5 (-0.4 to +1.3) | 0.51 |
+| V3 Transformer + head, average of 3 seeds | 51.2% | +0.4 (-3.5 to +4.4) | 0.50 |
+| **V4, the model in use** | 52.8% | 0 | 0.60 |
 
-Run backtest: `python backtest.py` (hit-opt) or `python backtest.py --mse` (MSE-opt)
+*Skill* is the hit rate minus what the same mix of up/down calls would score by chance.
+Zero inside the interval means no evidence. V3 here uses the corrected split and loss. Full output: [`reports/walk_forward.txt`](reports/walk_forward.txt).
 
-**Caveats:** Test period covers a strong bull regime. ML hit advantage over "always up" is modest (~2 pp). 18 symbols limits generalization; results are descriptive.
+**V4 equals "always up" because it found no usable feature on any of these days**, at any horizon, and so
+predicts each stock's average ([`reports/backtest.txt`](reports/backtest.txt)). That is the point: it does not invent a
+direction. It is not blind: on simulated markets it uses a lead with correlation 0.20 in 75% of cases, though only 29%
+at 0.08, so a faint effect could still be missed.
+
+### Why the earlier numbers were higher
+
+The previous 56.8% / 59.2% for V3 (2024-01 to 2026-08, 11,916 pairs) were not out of sample.
+Rebuilding that recipe on the same 11,916 pairs, three times, gives 56.5-59.1% and 58.0-61.4%, and shows why:
+54% of those pairs were in the training set and the rest picked the early-stopping epoch.
+The older 55.6% (V1) had a milder version of the same leak: its encoder early-stopped on the
+heads' test period. The quoted "95%" intervals also treated 5,700 overlapping, co-moving
+samples as independent; in simulation they contained the truth 26% of the time.
+
+### What the correlation audit found
+
+[`reports/corr_report.md`](reports/corr_report.md), from `python verify_correlations.py`:
+
+| Question | Answer |
+|---|---|
+| Can the gate tell a link from noise? | The old \|r\| >= 0.25 rule admitted 45.5% of pure noise. The verified gate admits 5%. |
+| Is a link more than "follows the market"? | Usually not: SPY is the strongest anchor in 75% of cases. Clear exceptions: IYT-IWM (+0.43 beyond SPY), MSFT-XLE (-0.32), JPM-IEF (-0.29). |
+| Do links last? | Yes. Strong ones (\|r\| >= 0.6) keep their sign into the next 60 days 99% of the time. |
+| Do anchors lead stocks? | No broad effect (p = 0.11). Oil -> transport (XLE -> IYT): r = -0.03, p = 0.56. |
+| Anything worth following up? | One candidate: MSFT after bond moves (IEF/TLT, 1 day): r = +0.09, same sign in all three thirds of the sample. Under 1% of variance, and picked from 432 tests, so confirm it on new data before using it. |
+
+So use correlation for **risk** (hedging, exposure, avoiding five copies of one bet), not for direction.
 
 ## Data Specification
 
@@ -93,21 +113,27 @@ Run backtest: `python backtest.py` (hit-opt) or `python backtest.py --mse` (MSE-
 Features: **58 = 50 macro (8×6 OHLCV+ret + VIX 2) + 8× rolling 60d corr vs SPY ×0.7** — z-score per window + soft corr. Legacy: 36 (7×5+1), V2: 44.
 
 ### Micro Symbols (18 stocks)
-`TSLA`, `NVDA`, `AAPL`, `MSFT`, `AMZN`, `META`, `GOOGL`, `AMD`, `INTC`, `XLC`, `NFLX`, `BABA`, `CRM`, `PYPL`, `IYT`, `JPM`, `UNH`, `COST` (V3: XYZ→IYT transport). Admission per `(micro, date)`: `max|corr_60d| ≥0.25` vs any anchor → ADMITTED, else REJECT (GME 0.09, AMC 0.22).
+`TSLA`, `NVDA`, `AAPL`, `MSFT`, `AMZN`, `META`, `GOOGL`, `AMD`, `INTC`, `XLC`, `NFLX`, `BABA`, `CRM`, `PYPL`, `IYT`, `JPM`, `UNH`, `COST` (V3: XYZ→IYT transport). Admission per `(micro, date)`: see [Correlation Gate](#correlation-gate).
 
-## Dynamic Correlation Gate
+## Correlation Gate
 
-Core thesis (oil→transport): not fixed correlations.
+`crius_fetch_hist.crius_mult_for(sym, date)` returns a long-only size multiplier:
 
-```python
-# corr_cache_v3.pkl: 11 916 entries — per (micro, date) 60d rolling vs 8 anchors
-best_macro, best_corr = max(corr_dict.items(), key=lambda kv: abs(kv[1]))
-if abs(best_corr) < 0.25: return 0.0  # veto for that index
-score = best_corr * pred_8d
-return base*(0.7+0.3*abs(best_corr)) if score > 0 else 0.0  # + scales, − vetoes
-# weekend/no cache → fallback base (0.5 neutral / 1.0 bull)
-```
-Env: `DT1_CORR_THR=0.25` (default). `crius_fetch_hist.crius_mult_for(..., corr_thr)`.
+1. **Regime** sets the base: bear 0, neutral 0.5, bull 1.
+2. **Link**: the largest 60-day |corr| over 8 anchors must be >= 0.25 *and* have p <= 0.05 against
+   randomly signed returns, counting all 8 anchors (`corr_verify.py`).
+3. **Direction**: the stock's own predicted return must be >= 0.012. Skipped, with a warning, when the model
+   has no usable signal: "I don't know" is not "down".
+4. **Size**: `base * (0.7 + 0.3 * |corr|)`.
+
+The V3 rule used `corr * pred > 0` for step 3. As `pred` is already the stock's own return, that
+bought predicted *falls* whenever the strongest anchor was negatively correlated. The fix is a matter
+of logic: in the walk-forward neither version picks better entries than chance.
+
+**In practice today** the signal is always neutral and no stock forecast is usable, so the gate comes down to:
+half size, and only for stocks with a verified link.
+
+Run `python build_corr_cache.py` and `python build_forecast_cache.py` daily. Dates without data still fall back to the base, now with a warning.
 
 ## Quick Start
 
@@ -115,23 +141,31 @@ Env: `DT1_CORR_THR=0.25` (default). `crius_fetch_hist.crius_mult_for(..., corr_t
 # 1. Install dependencies
 pip install -r requirements.txt
 
-# 2. Train the macro forecaster
-python -m finetune.train_macro_forecaster
+# 2. Train (seconds, no GPU)
+python finetune/train_ridge.py
 
-# 3. (Optional) Train stock heads
-python -m finetune.train_stock_heads
-
-# 4. Run visualizer
+# 3. Run visualizer
 python main.py
 
 # Or Streamlit dashboard
 streamlit run app.py
 
-# Run backtest
+# Is the correlation real? (no model needed, ~1 min)
+python verify_correlations.py
+
+# Does any model beat simple baselines out of sample? (--no-net skips the Transformer)
+python walk_forward.py --no-net
+python walk_forward.py
+
+# Refresh the DT1 gate's data (daily)
+python build_corr_cache.py
+python build_forecast_cache.py
+
+# Out-of-sample backtest of the model in use
 python backtest.py
 
 # Run tests
-python tests/test_parity.py
+python -m pytest tests
 ```
 
 ## Library Usage
@@ -149,7 +183,7 @@ analysis = get_full_analysis("NVDA")          # dict with signal, vix, charts, p
 ## Requirements
 
 - Python 3.10+
-- PyTorch (CUDA optional, auto-detected)
+- PyTorch, only for the old Transformer code and its tests
 - yfinance, pandas, numpy, matplotlib, streamlit, scipy
 
 ## License

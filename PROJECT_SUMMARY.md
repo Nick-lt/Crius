@@ -1,5 +1,8 @@
 # Crius — Macro/Micro Forecaster: Full Project Summary
 
+> **Historical.** This describes the original Transformer pipeline (7 anchors, 36 features). Since V4 the project runs on
+> `forecaster.py` (ridge regression). For the current state see `README.md` and `AGENTS.md`.
+
 ## 1. Purpose
 
 Live market visualization tool. Fetches 7 macro symbols + VIX via yfinance, runs a trained PyTorch Transformer encoder to produce a macro signal [-1,+1], then projects a stock's price trajectory over the next 8 trading days using either an ML head (trained stocks) or correlation-weighted momentum fallback (unknown stocks).
@@ -167,7 +170,7 @@ python -c "from main import get_full_analysis; print(get_full_analysis('NVDA'))"
 ## 9. Known Issues / Caveats
 
 - **UUP**: ETF proxy for DXY (dollar index). Works reliably with yfinance but is not the spot index (tracking error from futures roll). Alternative: `DX-Y.NYB` (ICE US Dollar Index) has spotty yfinance data.
-- **Backtest results** (held-out test, Apr 2025–Jul 2026, SPY +37%): ML hits 55.6% (CI 54.3–56.9%) vs momentum 49.7% (CI 48.4–51.0%). Cumulative PnL ML +71.2 vs mom +1.5, Sharpe +0.92 vs +0.02. ML beats momentum on MSE 13/18 stocks, Hit% 16/18 stocks. Caveat: test period covers only one regime (strong bull).
+- **Backtest results**: earlier figures (55.6% hit, Sharpe 0.92) were optimistic: the encoder early-stopped on the test period. Current results are in README.md.
 - **app.py** (Streamlit): Does NOT show ML predictions (pred_return) in the UI. The `pred_return` field exists in `get_full_analysis()` output but app.py only shows signal, VIX, charts, and raw projected prices.
 - **Windows cp1250 encoding**: Some Unicode chars (`\u2713` checkmark) crash on Polish Windows. Already replaced with ASCII "ok" in main.py. The `\u26a0` warning sign in visualize.py is embedded in matplotlib PNGs (safe).
 

@@ -1,5 +1,51 @@
 # Changelog
 
+## [V4] — 2026-12-26 — ridge regression replaces the Transformer
+
+### Changed
+- `forecaster.py` + `model/ridge.py` now drive the CLI, API, app, `crius_risk` and the DT1 gate. Train with
+  `python finetune/train_ridge.py`. Old checkpoints are no longer read.
+- The model says whether it has a usable signal (`informed`, `pred_informed`). If not, its forecast is the long-run
+  average, and neither the gate nor `crius_risk` treats it as a direction. **On current data it never has one**, so
+  the macro regime is always neutral: `crius_risk` gives 0.375 size, the gate 0.39-0.5 for verified links, else 0.
+- `crius_signals_v4.csv` and `micro_cache_v4.pkl` replace the v2 files. `build_forecast_cache.py` writes both (nothing in
+  the repo could build the old micro cache). An entry dated d uses only data from before d.
+- `backtest.py` scores the model in use, refitted quarterly on past data. `--mse` is gone, `--start` is new.
+- `CriusRisk.evaluate_for_tensor(tensor, ...)` → `evaluate_data(symbol, macro_data, vix, micro_df)`; `use_multi` is gone.
+- `pred_dist` no longer has `samples`; `pred_confidence` is None when there is no usable signal.
+
+## [V3.1] — 2026-12-26 — correlation verification
+
+
+### Fixed
+- Gate went long on predicted falls when the strongest anchor correlation was negative (`corr × pred > 0`).
+- Gate admitted 45% of pure noise; it now also needs a family-wise p-value ≤ 0.05.
+- Correlation cache stopped at a hard-coded 2026-08-21, after which the gate silently let everything through.
+- Encoder early-stopped on the heads' test set. All trainers now share `finetune/splits.py`.
+- `backtest_crius_rider.py` and `sweep_params.py` fed 41 features to a 36-feature model and hid the error, so
+  the Crius signal was always 0. Sharpe was also overstated by √3 (3-day steps annualised as daily).
+- `sweep_params.py` correlated price levels instead of returns, and tuned on training dates.
+- V3 graph head used raw returns as logits, which inflated `pred_8d`; the 0.012 threshold did not mean 1.2%.
+- `crius_risk`: a strongly negative 1-day forecast raised long size instead of blocking it.
+- App labelled V1 output as V3, and judged admission on the full history instead of 60 days.
+
+### Added
+- `verify_correlations.py`, `walk_forward.py`, `corr_verify.py`, `eval_stats.py`, 18 tests.
+
+- Macro datasets build each window once instead of once per epoch.
+
+### Why the Transformer had to go: it is too big for the data
+Retrained on 2017-12..2026-12, both encoders beat a constant forecast on validation but lose to it on
+the untouched test block (MSE ratio 1.03 for V1, 1.12 for V3); so do all stock heads (1.04-1.12).
+This is not only a lack of signal: on three simulated markets with a strong, known trend the V3 recipe
+scored 0.97, 1.55 and 1.04, a plain ridge 0.63, 1.03 and 0.54. A higher learning rate and simpler inputs did not help.
+
+### Withdrawn
+- V3 hit rates below (56.8%, 59.2%, IYT, CRM): 54% of that sample was training data. Out of sample V3 hits 51.2%, always-up 52.8%.
+
+### Changed
+- `backtest.py --purged` is gone: the split is always purged.
+
 ## [V3] — 2026-09-07 — 58-feat + dynamic correlation gate + Linear UI
 
 ### Macro

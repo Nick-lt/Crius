@@ -13,10 +13,16 @@ LOOKBACK = 120
 PRED_LEN = 8
 
 MODEL_PATH = "outputs/models/macro_forecaster/best.pt"
+RIDGE_PATH = "outputs/models/ridge_v4.json"   # the model in use (forecaster.py)
+# Transformer checkpoints: legacy, only run_model.py and the old trainers use them
 STOCK_HEAD_PATH = "outputs/models/stock_heads/best_hit.pt"  # hit-rate-optimized; use best.pt for lower MSE
 CHARTS_DIR = "outputs/charts"
 
-# 7 macro symbols + VIX as 8th feature → n_features = 7*5 + 1 = 36
+# 8 anchors for the forecaster, correlations and charts. Retrain after changing them.
+# (The legacy V1 encoder uses the first 7; its list is in finetune/dataset_macro.py.)
+# Weights of the macro signal's target: + = risk-on, - = risk-off
+MACRO_WEIGHTS = {'SPY': 0.30, 'IWM': 0.15, 'TLT': -0.10, 'IEF': -0.05,
+                 'HYG': 0.15, 'GLD': 0.10, 'UUP': -0.10, 'XLE': 0.08}
 MACRO_SYMBOLS = ['SPY', 'IWM', 'TLT', 'IEF', 'HYG', 'GLD', 'UUP', 'XLE']
 MACRO_DISPLAY_NAMES = {
     'SPY': 'S&P 500 (SPY)',

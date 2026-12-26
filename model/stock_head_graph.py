@@ -1,5 +1,14 @@
-# model/stock_head_graph.py — cross-symbol attention
-"""StockHeadGraph: symbols attend to each other (oil→transport)."""
+# model/stock_head_graph.py
+"""
+StockHeadGraph: per-stock multi-horizon head.
+
+Despite the name, symbols do NOT see each other: attention runs over a sequence
+of length 1, so it is a residual linear layer (tests/test_pipeline.py pins this
+down). Letting a day's 18 symbols attend to each other would not help by itself:
+each one's input is the SAME macro vector plus a constant embedding, so there is
+no stock-specific state to pass around. An "oil -> transport" link needs
+per-stock inputs first; walk_forward.py tests whether those add anything.
+"""
 import torch, torch.nn as nn
 
 class StockHeadGraph(nn.Module):
@@ -8,7 +17,6 @@ class StockHeadGraph(nn.Module):
         self.n_symbols=n_symbols; self.horizons=horizons; self.d_model=d_model
         self.embedding = nn.Embedding(n_symbols, embed_dim)
         self.embed_dropout = nn.Dropout(0.15)
-        # cross-attention over symbols in a batch
         self.attn = nn.MultiheadAttention(d_model+embed_dim, nhead, dropout=0.1, batch_first=True)
         self.norm = nn.LayerNorm(d_model+embed_dim)
         hidden=32
@@ -19,8 +27,6 @@ class StockHeadGraph(nn.Module):
         # repr_batch [B,d_model], sym_idx [B]
         emb = self.embed_dropout(self.embedding(sym_idx))  # [B,embed]
         x = torch.cat([repr_batch, emb], dim=1).unsqueeze(1)  # [B,1,D]
-        # attention over batch dimension (symbols in same date window should be batched together for true cross)
-        # Here B is mixed dates/symbols; for efficiency we attend within batch
         attn_out,_ = self.attn(x, x, x)  # [B,1,D]
         x = self.norm(x + attn_out).squeeze(1)  # [B,D]
         h = self.trunk(x)  # [B,hidden]

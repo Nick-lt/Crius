@@ -5,6 +5,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import torch, numpy as np, os
 from torch.utils.data import DataLoader, Subset
 import fetch_data, config
+from finetune.losses import direction_loss
+from finetune.splits import SPLIT_ID, time_split
 from model.macro_forecaster_aux import MacroForecasterAux
 from model.stock_head_graph import StockHeadGraph
 from finetune.dataset_macro_v3 import N_FEATURES_V3, _build_macro_window_v3
@@ -35,7 +37,7 @@ def build_dataset():
                 if isinstance(c5, pd.Series): c5=c5.iloc[0]
                 if isinstance(c8, pd.Series): c8=c8.iloc[0]
                 r1=float(c1/c0-1); r5=float(c5/c0-1); r8=float(c8/c0-1)
-                samples.append((feat, sym, np.array([r1,r5,r8], dtype=np.float32)))
+                samples.append((feat, sym, np.array([r1,r5,r8], dtype=np.float32), i))
             except: continue
     return samples, macro_data, vix, common, micro_data
 
@@ -72,11 +74,17 @@ def main():
             self.reprs=reprs; self.samples=samples; self.st2i=sym_to_idx
         def __len__(self): return len(self.samples)
         def __getitem__(self, i):
-            _, sym, tgt = self.samples[i]
+            _, sym, tgt, _ = self.samples[i]
             return self.reprs[i], torch.tensor(self.st2i[sym], dtype=torch.long), torch.tensor(tgt, dtype=torch.float32)
     ds=HeadDS(reprs, samples, sym_to_idx)
-    n=len(ds); cut=int(n*0.85)
-    tr_idx, va_idx = list(range(cut)), list(range(cut, n))
+    # Cut by DATE and purge the label horizon; the test block matches the encoder's.
+    i_tr, i_va, i_te = time_split(len(common)-120-8-1, gap=8)
+    tr_idx=[k for k,smp in enumerate(samples) if smp[3] in i_tr]
+    va_idx=[k for k,smp in enumerate(samples) if smp[3] in i_va]
+    print(f"Train {len(tr_idx)} Val {len(va_idx)} test starts {common[120+i_te[0]].date()} (untouched)")
+    sigma=torch.tensor(np.stack([samples[k][2] for k in tr_idx]).std(0), dtype=torch.float32, device=device)
+    # MSE is in units of sigma so that neither loss swamps the other
+    loss_fn=lambda pred, tgt: 0.7*(((pred-tgt)/sigma)**2).mean() + 0.3*direction_loss(pred, tgt, sigma)
     tr_loader=DataLoader(Subset(ds, tr_idx), batch_size=BATCH, shuffle=True)
     va_loader=DataLoader(Subset(ds, va_idx), batch_size=BATCH)
     head=StockHeadGraph(len(syms), d_model=64, embed_dim=16, horizons=HORIZONS).to(device)
@@ -87,7 +95,6 @@ def main():
             elif sec=='finance': head.embedding.weight[i] -= 0.2
     print(f"Params head {sum(p.numel() for p in head.parameters())}")
     opt=torch.optim.AdamW(head.parameters(), lr=LR, weight_decay=1e-4)
-    bce=torch.nn.BCEWithLogitsLoss(); mse=torch.nn.MSELoss()
     best=float('inf'); patience=0; out="outputs/models/stock_heads/graph_v3_aux.pt"
     os.makedirs(os.path.dirname(out), exist_ok=True)
     for epoch in range(1, EPOCHS+1):
@@ -96,7 +103,7 @@ def main():
             repr_b, sidx, tgt = repr_b.to(device), sidx.to(device), tgt.to(device)
             opt.zero_grad()
             pred = head(repr_b, sidx)
-            loss = 0.7*mse(pred, tgt)+0.3*bce(pred, (tgt>0).float())
+            loss = loss_fn(pred, tgt)
             loss.backward(); torch.nn.utils.clip_grad_norm_(head.parameters(),1.0); opt.step()
             tr_ls.append(loss.item())
         head.eval(); va_ls=[]
@@ -104,10 +111,10 @@ def main():
             for repr_b, sidx, tgt in va_loader:
                 repr_b, sidx, tgt = repr_b.to(device), sidx.to(device), tgt.to(device)
                 pred=head(repr_b, sidx)
-                va_ls.append((0.7*mse(pred,tgt)+0.3*bce(pred, (tgt>0).float())).item())
+                va_ls.append(loss_fn(pred, tgt).item())
         tr_l=np.mean(tr_ls); va_l=np.mean(va_ls)
         print(f"Epoch {epoch:2d} train {tr_l:.5f} val {va_l:.5f}")
-        if va_l < best: best=va_l; patience=0; torch.save({"model_state_dict":head.state_dict(),"symbol_names":syms,"horizons":HORIZONS,"d_model":64,"embed_dim":16}, out); print(f" -> saved {out}")
+        if va_l < best: best=va_l; patience=0; torch.save({"model_state_dict":head.state_dict(),"symbol_names":syms,"horizons":HORIZONS,"d_model":64,"embed_dim":16,"split":SPLIT_ID,"test_start":str(common[120+i_te[0]].date())}, out); print(f" -> saved {out}")
         else:
             patience+=1
             if patience>=PATIENCE: print("Early stop"); break
