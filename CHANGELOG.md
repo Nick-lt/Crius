@@ -19,6 +19,14 @@ Checkpoints must be **retrained**: the split changed, and older encoders saw the
 ### Added
 - `verify_correlations.py`, `walk_forward.py`, `corr_verify.py`, `eval_stats.py`, 18 tests.
 
+- Macro datasets build each window once instead of once per epoch.
+
+### Known problem: the Transformer encoder is too big for the data
+Retrained on 2017-12..2026-12, both encoders beat a constant forecast on validation but lose to it on
+the untouched test block (MSE ratio 1.03 for V1, 1.12 for V3); so do all stock heads (1.04-1.12).
+This is not only a lack of signal: on three simulated markets with a strong, known trend the V3 recipe
+scored 0.97, 1.55 and 1.04, a plain ridge 0.63, 1.03 and 0.54. A higher learning rate and simpler inputs did not help.
+
 ### Withdrawn
 - V3 hit rates below (56.8%, 59.2%, IYT, CRM): 54% of that sample was training data. Out of sample V3 hits 51.2%, always-up 52.8%.
 

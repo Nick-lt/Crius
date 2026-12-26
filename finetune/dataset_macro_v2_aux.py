@@ -1,6 +1,7 @@
 """Dataset V2 with auxiliary SPY/IWM direction labels for macro-head."""
 import torch, numpy as np, pandas as pd
 from torch.utils.data import Dataset
+from finetune.item_cache import cached_item
 from .dataset_macro_v2 import N_FEATURES_V2, _build_macro_window_v2, MACRO_SYMBOLS, WEIGHTS
 
 class MacroDatasetV2Aux(Dataset):
@@ -11,6 +12,7 @@ class MacroDatasetV2Aux(Dataset):
         self.common_idx=common.sort_values()
         self.samples=[None]* (len(self.common_idx)-lookback-pred_len-1)
     def __len__(self): return len(self.common_idx)-self.lookback-self.pred_len-1
+    @cached_item
     def __getitem__(self, idx):
         t_idx=idx
         t=self.common_idx[t_idx]; end_t=self.common_idx[t_idx+self.lookback]; fut=self.common_idx[t_idx+self.lookback+self.pred_len]

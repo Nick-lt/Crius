@@ -33,6 +33,19 @@ def test_encoder_never_trains_or_stops_on_head_test_dates():
     assert w[tr].max() + H < w[va].min() and w[va].max() + H < w[te].min()
 
 
+def test_cached_windows_are_identical_to_fresh_ones():
+    from finetune.dataset_macro_v2 import MacroDatasetV2
+    from finetune.dataset_macro_v2_aux import MacroDatasetV2Aux
+    from finetune.dataset_macro_v3 import MacroDatasetV3
+    macro, vix, _ = make_market(200)
+    for cls in (MacroDataset, MacroDatasetV2, MacroDatasetV2Aux, MacroDatasetV3):
+        ds = cls(macro, vix)
+        ds[3]
+        for cached, fresh in zip(ds[3], cls.__getitem__.__wrapped__(ds, 3)):
+            assert torch.equal(cached, fresh)
+        assert not torch.equal(ds[3][0], ds[4][0])
+
+
 def test_walk_forward_folds_are_purged():
     for tr, va, te in wf.folds(1500, 5):
         assert tr[-1] + wf.H < va[0] and va[-1] + wf.H <= te[0]

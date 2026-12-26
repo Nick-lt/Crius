@@ -15,6 +15,7 @@ import torch
 import numpy as np
 import pandas as pd
 from torch.utils.data import Dataset
+from finetune.item_cache import cached_item
 
 MACRO_SYMBOLS = ['SPY', 'IWM', 'TLT', 'IEF', 'HYG', 'GLD', 'UUP']
 WEIGHTS = {'SPY': 0.30, 'IWM': 0.15, 'TLT': -0.10, 'IEF': -0.05, 'HYG': 0.15, 'GLD': 0.10, 'UUP': -0.10}
@@ -99,5 +100,6 @@ class MacroDatasetV2(Dataset):
         y = np.tanh(y_raw * 20)
         return x, torch.tensor(y, dtype=torch.float32)
 
+    @cached_item
     def __getitem__(self, idx):
         return self.build_sample(idx)

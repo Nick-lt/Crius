@@ -1,6 +1,7 @@
 """Dataset V3 — 50 macro feats + 8 rolling corr feats = 58, balanced (60d window, nie za losowo)."""
 import torch, numpy as np, pandas as pd
 from torch.utils.data import Dataset
+from finetune.item_cache import cached_item
 
 MACRO_SYMBOLS = ['SPY','IWM','TLT','IEF','HYG','GLD','UUP','XLE']
 WEIGHTS = {'SPY':0.30,'IWM':0.15,'TLT':-0.10,'IEF':-0.05,'HYG':0.15,'GLD':0.10,'UUP':-0.10,'XLE':0.08}
@@ -85,6 +86,7 @@ class MacroDatasetV3(Dataset):
         for s in MACRO_SYMBOLS: common=common.intersection(data_dict[s].index)
         self.common_idx=common.sort_values()
     def __len__(self): return len(self.common_idx)-self.lookback-self.pred_len-1
+    @cached_item
     def __getitem__(self, idx):
         t_idx=idx; end_t=self.common_idx[t_idx+self.lookback]; fut=self.common_idx[t_idx+self.lookback+self.pred_len]
         x=_build_macro_window_v3(self.data, self.vix, self.common_idx, t_idx, self.lookback)
